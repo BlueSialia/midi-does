@@ -591,4 +591,3 @@ number = 95
 [[devices."X-TOUCH MINI:X-TOUCH MINI MIDI 1".layers]]
 name = "MCMode"
 bank_offset = 0
-icons = []

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::actions::Action;
 use crate::midi::stable_port_key;
@@ -256,13 +256,90 @@ impl Config {
 
     pub fn load() -> Result<Self, LoadError> {
         let path = Self::config_path().ok_or(LoadError::NoConfigDir)?;
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, LoadError> {
         if !path.exists() {
             return Ok(Config::default());
         }
-        let content = std::fs::read_to_string(&path).map_err(LoadError::Io)?;
-        let mut config: Config = toml::from_str(&content).map_err(LoadError::Parse)?;
-        config.normalize();
+        let content = std::fs::read_to_string(path).map_err(LoadError::Io)?;
+        Self::parse_validated(&content)
+    }
+
+    pub fn parse_validated(content: &str) -> Result<Self, LoadError> {
+        let mut config: Config = toml::from_str(content).map_err(LoadError::Parse)?;
+        config.normalize()?;
+        config.validate()?;
         Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), LoadError> {
+        for device in self.devices.values() {
+            if device.layers.is_empty() {
+                return Err(LoadError::Invalid(format!(
+                    "device '{}' has no layers",
+                    device.port_name
+                )));
+            }
+            for (i, layer) in device.layers.iter().enumerate() {
+                if device.layers[..i].iter().any(|l| l.name == layer.name) {
+                    return Err(LoadError::Invalid(format!(
+                        "duplicate layer name '{}' on device '{}'",
+                        layer.name, device.port_name
+                    )));
+                }
+            }
+            for (i, hw) in device.hardware.iter().enumerate() {
+                if device.hardware[..i].iter().any(|h| h.id == hw.id) {
+                    return Err(LoadError::Invalid(format!(
+                        "duplicate hardware id '{}' on device '{}'",
+                        hw.id, device.port_name
+                    )));
+                }
+                for (j, input) in hw.inputs.iter().enumerate() {
+                    if input.label.is_empty()
+                        || hw.inputs[..j]
+                            .iter()
+                            .any(|other| other.label == input.label)
+                    {
+                        return Err(LoadError::Invalid(format!(
+                            "empty or duplicate input label '{}' on hardware '{}'",
+                            input.label, hw.id
+                        )));
+                    }
+                    if input.channel > 15 || input.number > 127 {
+                        return Err(LoadError::Invalid(format!(
+                            "input '{}' on hardware '{}' has out-of-range channel {} or number {} (expected channel 0-15, number 0-127)",
+                            input.label, hw.id, input.channel, input.number
+                        )));
+                    }
+                }
+                for (j, output) in hw.outputs.iter().enumerate() {
+                    if output.label.is_empty()
+                        || hw.outputs[..j]
+                            .iter()
+                            .any(|other| other.label == output.label)
+                    {
+                        return Err(LoadError::Invalid(format!(
+                            "empty or duplicate output label '{}' on hardware '{}'",
+                            output.label, hw.id
+                        )));
+                    }
+                    let (max_channel, max_number) = match output.kind {
+                        OutputKind::Led | OutputKind::LedRingCc => (15, 127),
+                        OutputKind::LedRing | OutputKind::Scribble => (7, 127),
+                    };
+                    if output.channel > max_channel || output.number > max_number {
+                        return Err(LoadError::Invalid(format!(
+                            "output '{}' on hardware '{}' has out-of-range channel/index {} or number {} (max channel/index {max_channel}, max number {max_number})",
+                            output.label, hw.id, output.channel, output.number
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rebuild `devices`/`device_order` into a canonical form after
@@ -271,7 +348,7 @@ impl Config {
     /// `client_id:port_id` suffixes in port names with the stable
     /// `client_name:port_name` identity, so a device replugged under a new
     /// client ID still resolves to the same config entry.
-    fn normalize(&mut self) {
+    fn normalize(&mut self) -> Result<(), LoadError> {
         let mut remaining = std::mem::take(&mut self.devices);
 
         let ordered: Vec<DeviceConfig> = std::mem::take(&mut self.device_order)
@@ -286,26 +363,34 @@ impl Config {
         for mut device in ordered.into_iter().chain(missing) {
             let key = stable_port_key(&device.port_name).to_string();
             device.port_name = key.clone();
-            if devices.insert(key.clone(), device).is_none() {
-                order.push(key);
-            } else {
-                log::warn!("Device '{key}' maps to a duplicate identity; keeping the last one");
+            if devices.insert(key.clone(), device).is_some() {
+                return Err(LoadError::DuplicateDevice(key));
             }
+            order.push(key);
         }
 
         self.devices = devices;
         self.device_order = order;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), SaveError> {
         let path = Self::config_path().ok_or(SaveError::NoConfigDir)?;
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), SaveError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(SaveError::Io)?;
         }
         let content = toml::to_string_pretty(self).map_err(SaveError::Serialize)?;
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, &content).map_err(SaveError::Io)?;
-        std::fs::rename(&tmp, &path).map_err(SaveError::Io)?;
+        if path.exists() {
+            // Preserve the previous file so an unexpected overwrite can be recovered.
+            let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+        }
+        std::fs::rename(&tmp, path).map_err(SaveError::Io)?;
         Ok(())
     }
 }
@@ -350,6 +435,10 @@ pub enum LoadError {
     Io(#[from] std::io::Error),
     #[error("TOML parse error: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("duplicate device identity '{0}'")]
+    DuplicateDevice(String),
+    #[error("invalid config: {0}")]
+    Invalid(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -630,7 +719,7 @@ port_name = "port-a"
 device_order = ["stale"]
 "#;
         let mut config: Config = toml::from_str(toml_str).unwrap();
-        config.normalize();
+        config.normalize().unwrap();
         assert_eq!(config.device_names(), &["port-a"]);
 
         // Missing device_order entirely: rebuilt from the map.
@@ -639,7 +728,7 @@ device_order = ["stale"]
 port_name = "port-b"
 "#;
         let mut config2: Config = toml::from_str(toml_str2).unwrap();
-        config2.normalize();
+        config2.normalize().unwrap();
         assert_eq!(config2.device_names(), &["port-b"]);
     }
 
@@ -655,7 +744,7 @@ grid_columns = 10
 grid_rows = 3
 "#;
         let mut config: Config = toml::from_str(toml_str).unwrap();
-        config.normalize();
+        config.normalize().unwrap();
 
         assert_eq!(config.device_names(), &["X-TOUCH MINI:X-TOUCH MINI MIDI 1"]);
         let device = config
@@ -679,5 +768,135 @@ grid_rows = 3
         assert_eq!(s.trim(), "kind = \"led_ring_cc\"");
         let back: Wrap = toml::from_str(&s).unwrap();
         assert_eq!(back.kind, OutputKind::LedRingCc);
+    }
+
+    #[test]
+    // #feature FACE-ICON
+    fn icon_type_all_variants_display_and_roundtrip() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Wrap {
+            kind: IconType,
+        }
+        let expected = [
+            (IconType::Button, "Button"),
+            (IconType::Knob, "Knob"),
+            (IconType::Fader, "Fader"),
+            (IconType::Encoder, "Encoder"),
+        ];
+        for (ty, label) in expected {
+            assert_eq!(ty.to_string(), label);
+            let s = toml::to_string(&Wrap { kind: ty }).unwrap();
+            assert_eq!(toml::from_str::<Wrap>(&s).unwrap().kind, ty);
+        }
+    }
+
+    #[test]
+    // #feature CFG-LOAD
+    fn parse_validated_rejects_duplicate_device_identities_without_dropping() {
+        let toml_str = r#"
+[devices.one]
+port_name = "Dev:Port 24:0"
+
+[devices.two]
+port_name = "Dev:Port"
+"#;
+        assert!(matches!(
+            Config::parse_validated(toml_str),
+            Err(LoadError::DuplicateDevice(_))
+        ));
+    }
+
+    #[test]
+    // #feature CFG-LOAD
+    fn parse_validated_rejects_out_of_range_midi_and_duplicate_labels() {
+        let bad_channel = r#"
+[devices.d]
+port_name = "d"
+[[devices.d.hardware]]
+id = "h0"
+type = "knob"
+[[devices.d.hardware.inputs]]
+label = "in0"
+kind = "cc"
+channel = 16
+number = 1
+"#;
+        let r = Config::parse_validated(bad_channel);
+        assert!(matches!(r, Err(LoadError::Invalid(_))), "got: {r:?}");
+
+        let dup_input = r#"
+[devices.d]
+port_name = "d"
+[[devices.d.hardware]]
+id = "h0"
+type = "knob"
+[[devices.d.hardware.inputs]]
+label = "in0"
+kind = "cc"
+channel = 0
+number = 1
+[[devices.d.hardware.inputs]]
+label = "in0"
+kind = "cc"
+channel = 0
+number = 2
+"#;
+        assert!(matches!(
+            Config::parse_validated(dup_input),
+            Err(LoadError::Invalid(_))
+        ));
+
+        let bad_ring_index = r#"
+[devices.d]
+port_name = "d"
+[[devices.d.hardware]]
+id = "h0"
+type = "knob"
+[[devices.d.hardware.outputs]]
+label = "r0"
+kind = "led_ring"
+channel = 8
+"#;
+        assert!(matches!(
+            Config::parse_validated(bad_ring_index),
+            Err(LoadError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    // #feature CFG-SAVE
+    fn save_to_and_load_from_roundtrip_and_backup_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+
+        let mut cfg = make_test_config();
+        cfg.save_to(&path).unwrap();
+        assert!(!path.with_extension("toml.bak").exists());
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.device_count(), 1);
+
+        cfg.insert_device(
+            "second".into(),
+            DeviceConfig {
+                port_name: "second".into(),
+                grid_columns: 8,
+                grid_rows: 4,
+                hardware: vec![],
+                layers: default_layers(),
+            },
+        );
+        cfg.save_to(&path).unwrap();
+        let backup = std::fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        let restored_backup: Config = toml::from_str(&backup).unwrap();
+        assert_eq!(restored_backup.device_count(), 1);
+        assert_eq!(Config::load_from(&path).unwrap().device_count(), 2);
+
+        std::fs::write(&path, "not [ valid toml").unwrap();
+        assert!(Config::load_from(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "not [ valid toml",
+            "load must never rewrite a broken file"
+        );
     }
 }
