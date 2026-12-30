@@ -218,3 +218,121 @@ fn feedback_entries_roundtrip_in_config() {
         Some(Source::Volume { target }) if target == "alsa_output.pci-0000_00_1f.3.analog-stereo"
     ));
 }
+
+/// #feature CFG-LOAD, #feature CFG-SAVE
+#[test]
+fn public_load_from_and_save_to_preserve_validated_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let mut cfg = Config::default();
+    cfg.insert_device(
+        "X-Touch".into(),
+        DeviceConfig {
+            port_name: "X-Touch".into(),
+            grid_columns: 8,
+            grid_rows: 4,
+            hardware: vec![],
+            layers: vec![LayerDef {
+                name: "A".into(),
+                bank_offset: 0,
+                icons: vec![],
+            }],
+        },
+    );
+    cfg.save_to(&path).unwrap();
+    assert_eq!(Config::load_from(&path).unwrap().device_count(), 1);
+
+    fs::write(&path, "invalid = [ unclosed").unwrap();
+    assert!(Config::load_from(&path).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [ unclosed");
+}
+
+/// Documentation/test guard: every feature marked `[x]` in README must have a
+/// `#feature <ID>` tag in source, and no `[ ]` or `[-]` feature may carry tags.
+#[test]
+fn readme_feature_checklist_matches_source_feature_tags() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let readme = fs::read_to_string(format!("{manifest_dir}/README.md")).unwrap();
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut rs_files = Vec::new();
+    collect_rs_files(
+        &std::path::Path::new(manifest_dir).join("src"),
+        &mut rs_files,
+    );
+
+    let mut tagged = std::collections::BTreeSet::new();
+    for f in rs_files {
+        let text = fs::read_to_string(f).unwrap();
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(pos) = rest.find("#feature ") {
+                let after = &rest[pos + 9..];
+                let id: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if !id.is_empty() {
+                    tagged.insert(id);
+                }
+                rest = &after[1..];
+            }
+        }
+    }
+
+    let mut checked = std::collections::BTreeSet::new();
+    for line in readme.lines() {
+        let line = line.trim();
+        let (marker, rest) = if let Some(r) = line.strip_prefix("- [x] `") {
+            ('x', r)
+        } else if let Some(r) = line.strip_prefix("- [ ] `") {
+            (' ', r)
+        } else if let Some(r) = line.strip_prefix("- [-] `") {
+            ('-', r)
+        } else {
+            continue;
+        };
+        let id = rest.split('`').next().unwrap();
+        match marker {
+            'x' => {
+                assert!(
+                    tagged.contains(id),
+                    "feature {id} marked [x] but has no #feature tag"
+                );
+                checked.insert(id.to_string());
+            }
+            _ => {
+                assert!(
+                    !tagged.contains(id),
+                    "feature {id} not marked [x] but has a #feature tag"
+                );
+            }
+        }
+    }
+
+    for id in tagged {
+        assert!(
+            checked.contains(&id),
+            "#feature {id} exists in src but not marked [x] in README"
+        );
+    }
+}
+
+/// #feature CFG-LOAD
+#[test]
+fn bundled_example_config_passes_load_validation() {
+    let example = include_str!("../configs/x-touch mini.toml");
+    let cfg =
+        Config::parse_validated(example).expect("bundled example config must load and validate");
+    assert!(cfg.device_count() >= 1);
+}

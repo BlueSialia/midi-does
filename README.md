@@ -56,7 +56,7 @@ Test functions are tagged with `#feature <ID>`.
 
 ### MCU Protocol
 
-- [ ] `MCU-FADER` — MCU fader input (pitch bend with bank offset)
+- [ ] `MCU-FADER` — Fader input via pitch bend
 - [x] `MCU-SCRIB` — Scribble strip output (7-char × 2 line SysEx)
 - [x] `MCU-RING` — LED ring output via MCU SysEx (Single mode; Pan/Fan/Spread not implemented)
 - [ ] `MCU-BANK` — Fader bank offset (+8 / -8 / set)
@@ -82,13 +82,13 @@ Test functions are tagged with `#feature <ID>`.
 - [x] `FB-RING` — Volume level → LED ring segments via feedback source (MCU SysEx `led_ring` or standard CC `led_ring_cc` outputs)
 - [ ] `FB-SCRIB` — PipeWire object name → scribble strip auto-population (via feedback source)
 - [-] `FB-RATE` — Feedback rate limiting / debouncing (80 ms)
-- [ ] `FB-CUSTOM` — User-defined feedback sources (`Source::Custom` commands)
+- [x] `FB-CUSTOM` — User-defined feedback sources (`Source::Custom` commands)
 
 ### PipeWire
 
 - [x] `PW-OBJ` — Object listing (sinks, sources, streams)
 - [x] `PW-VOL` — Volume state monitoring
-- [ ] `PW-MUTE` — Mute state monitoring
+- [x] `PW-MUTE` — Mute state monitoring
 - [ ] `PW-CONN` — PipeWire connection monitoring
 - [ ] `PW-META` — Stream metadata enrichment 
 - [-] `PW-METER` — Audio level meters in the UI
@@ -106,14 +106,14 @@ Test functions are tagged with `#feature <ID>`.
 
 ### UI / System
 
-- [x] `UI-TRAY` — System tray integration (icon click/`Show` restores, `Quit` exits; close button hides to tray)
+- [x] `UI-TRAY` — System tray integration
 - [ ] `UI-THEME` — System theme detection (dark / light)
-- [ ] `UI-KEYS` — Keyboard shortcuts (Escape, Ctrl+S)
+- [x] `UI-KEYS` — Keyboard shortcuts
 - [ ] `UI-MODAL` — Modal dialogs (add device, icon editor)
 - [ ] `UI-STATUS` — Status bar (status message, active layer)
 - [-] `UI-HEADLESS` — CLI / headless mode (no GUI)
 - [-] `UI-MULTIWIN` — Multiple device windows
-- [x] `UI-MINIMIZE` — Minimize to tray on close
+- [x] `UI-MINIMIZE` — Close window to tray
 
 </details>
 
