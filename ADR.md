@@ -10,7 +10,7 @@ The format is based on the [Y-Statement](https://adr.github.io/adr-templates/#y-
 
 ### Single Crate Structure
 
-In the context of organizing config parsing, MIDI handling, PipeWire communication, UI rendering, and action execution, facing the choice between a single crate and a workspace, we decided for a single Rust crate with modules to achieve simplicity and avoid build complexity for a small codebase, accepting that all code compiles as one unit and module boundaries are enforced only by `pub` visibility.
+In the context of organizing config, MIDI, PipeWire, UI, and actions, facing the choice between a single crate and a workspace, we decided for a single Rust crate with modules to achieve simple builds for a small codebase, accepting that module boundaries rely on `pub` visibility.
 
 ---
 
@@ -18,15 +18,19 @@ In the context of organizing config parsing, MIDI handling, PipeWire communicati
 
 ### Iced for GUI
 
-In the context of building a Linux desktop application with two-panel layout, forms, picklists, and modal dialogs, facing the need for a GUI framework, we decided for Iced (v0.14) to achieve a pure-Rust stack with no foreign language bindings or JavaScript toolchain, accepting lock-in to the `wgpu` rendering backend and the need to bridge background threads via `mpsc` channels instead of Iced's async channels.
+In the context of building a Linux desktop GUI with lists, picklists, and modal editors, facing the need for a GUI framework, we decided for Iced (v0.14) to achieve a pure-Rust stack with no foreign bindings or JS toolchain, accepting lock-in to `wgpu` and custom bridges from background threads.
 
 ### Two-Panel Layout and Modal Editing
 
-In the context of showing configured MIDI devices and editing their control mappings, facing the need for a UI layout and an editing model, we decided for a two-panel layout with the device list on the left (1:3 ratio) and a modal overlay for icon editing that writes directly to in-memory config and saves on close, to achieve a familiar list-detail pattern and a simple, natural editing flow, accepting fixed fill portions with no resizable split, potential scrolling on very narrow windows, and the loss of unsaved changes if the app is restarted mid-edit (there is no cancel/undo path).
+In the context of editing per-device control mappings, facing the choice of editing flow, we decided for a two-panel list-detail layout (1:3) with an icon editor modal that writes directly to in-memory config (autosaved when dirty and saved on close) to achieve immediate persistence without form-state plumbing, accepting fixed split proportions and no cancel/undo path.
 
-### X11 Backend Preference for Hide-to-Tray
+### Window Close/Reopen for Hide-to-Tray
 
-In the context of hiding the window to the system tray when the user closes it, facing native Wayland's lack of a window-hide/unmap API, we decided for preferring X11/XWayland by unsetting `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` whenever `DISPLAY` is set to achieve reliable hide-to-tray and taskbar removal, accepting that native Wayland sessions are never used and the environment mutation is process-wide.
+In the context of minimizing the app to the system tray while it acts mostly as a background service, facing Iced redrawing hidden windows and native Wayland lacking a hide API, we decided for running as an `iced::daemon` that closes the native window on close-to-tray and reopens it via tray `Show` (`exit_on_close_request = false`), to achieve zero hidden-window rendering and guaranteed exit only via explicit Quit paths, accepting window/compositor recreation cost when reopening from tray.
+
+### X11 Backend Preference
+
+In the context of running on XWayland-capable Linux sessions, facing X11-specific tray integration expectations, we decided for unsetting `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` before spawning threads whenever a non-empty `DISPLAY` is set, to achieve a consistent X11 backend, accepting that native Wayland is bypassed when `DISPLAY` is present and process-wide environment mutation at startup.
 
 ---
 
@@ -34,39 +38,51 @@ In the context of hiding the window to the system tray when the user closes it, 
 
 ### midir for MIDI I/O
 
-In the context of discovering and reading from ALSA MIDI ports and writing MIDI output for LED/display feedback, facing the need for a Rust MIDI library, we decided for midir (v0.11) to achieve a simple, well-established API with transparent ALSA backend handling and output support, accepting that `MidiInput::connect()` consumes `self` (requiring a fresh `MidiInput` per connection) and that ports are identified by name.
+In the context of discovering and reading ALSA MIDI ports and writing feedback to devices, facing the need for a MIDI library, we decided for `midir` (v0.11), to achieve a well-established ALSA-backed API for input and output, accepting that `MidiInput::connect` consumes `self` and ports are matched by name.
 
 ### Relative Encoder Decoding
 
-In the context of handling endless rotary encoders that send relative values instead of absolute positions, facing different encoding schemes across controllers, we decided for a selectable decoding scheme (Sign-Magnitude, Two's Complement, Binary Offset) multiplied by a configurable step to achieve compatibility with the X-TOUCH MINI and other controllers without hardcoding, accepting per-action encoder configuration and the default step of 0.01 (1% volume).
+In the context of rotary encoders sending relative steps, facing incompatible controller encodings, we decided for selectable decoding (Sign-Magnitude, Two's Complement, Binary Offset) scaled by a configurable step (default 0.01), to achieve controller-agnostic encoder support, accepting per-action configuration.
 
-### Manual Device Discovery (No Auto-Discovery)
+### Manual Device Discovery
 
-In the context of MIDI devices connecting and disconnecting dynamically, facing the risk of adding virtual ports and system ports to the config, we decided for manual device discovery requiring the user to click "+ Add Device" and pick from a filtered list to achieve explicit user control over which devices are managed, accepting that a first-time user sees an empty device list and must take explicit action.
+In the context of controllers being plugged and unplugged dynamically, facing unwanted virtual or system MIDI ports appearing in config, we decided for manual addition via a filtered "+ Add Device" picker (excluding the app's own ports), to achieve explicit user control over managed devices, accepting that new users start with an empty device list and must add devices explicitly.
 
-### MIDI Message Parsing and Output
+### MIDI Event Coverage and Shared Output Handle
 
-In the context of MCU-compatible controllers sending motorized fader positions via pitch bend and exchanging display feedback via SysEx, and controllers needing to receive LEDs, rings, scribble strips, and arbitrary messages, facing incomplete MIDI event coverage and the need for MIDI output, we decided for adding `MidiEvent::PitchBend` (14-bit scaled to 0–127) and `MidiEvent::SysEx` (raw bytes, logged but not dispatched) plus a single `MidiOutputHandle` per device shared by `MidiSendNote`/`MidiSendCc` actions and feedback entries, to achieve one output connection covering explicit sends and display feedback, accepting that SysEx events have no dispatch path, the unscaled 14-bit value is only visible in the monitor, and LED-specific actions were removed in favor of feedback-driven display (the blink state machine was dropped).
+In the context of reading controllers and driving LEDs, rings, and displays, facing partial event coverage and multiple features needing MIDI output, we decided for `PitchBend` (actions match its high 7 bits) and monitor-only `SysEx` events plus one shared `MidiOutputHandle` per device for `MidiSend` actions and feedback entries, to achieve unified output connections without action-specific LED logic, accepting that SysEx input is not dispatched to actions and LED control is feedback-driven.
 
-### Name-Based MIDI Port Identity and Hotplug Reconnection
+### Name-Based MIDI Port Identity and Hotplug
 
-In the context of attributing MIDI events to a configured device and reconnecting after hotplug, facing instability from midir's fresh ALSA client per `connect()` and from ALSA client IDs (`client_id:port_id`) that the kernel reassigns on every registration, we decided for a stable port identity derived from the `client_name:port_name` prefix of the midir port name, used as the config key and stored in `port_name`, to achieve consistent device resolution across replugs/reboots, duplicate-free reconnects via `HashMap<port_name, MidiInputConnection>`, and automatic input/output handle recreation on hotplug, accepting that two identical controllers sharing the same `client_name:port_name` are indistinguishable by name alone and that ports are polled every 3 seconds.
+In the context of attributing events to devices and recovering from replugs, facing kernel-assigned `client_id:port_id` values changing on every connection, we decided for stable `client_name:port_name` identities as config keys with one connection per key, independent input/output reconnects, and explicit disconnect on removal or unplug, to achieve duplicate-free recovery across reboots, accepting that identical controllers with the same prefix are indistinguishable and ports are polled every 3 s.
+
+### Scoped MIDI Learn
+
+In the context of configuring bindings with several MIDI devices attached, facing interference from other controllers during Learn, we decided for capturing only events from the target device's port and passing other ports' events to normal dispatch, to achieve unambiguous learning, accepting that multi-device simultaneous Learn is unsupported.
 
 ---
 
 ## PipeWire & Audio
 
-### Native PipeWire Operations and Stream Metadata
+### Native PipeWire Operations and Stable Node Names
 
-In the context of listing PipeWire objects, reading their state, executing audio operations (volume, mute, routing), and labeling streams readably, facing pipewire-rs's complex and poorly documented SPA parameter API, we decided for using the `pipewire` crate for both live monitoring and native volume/mute/routing operations, and for extracting `application.name`, `application.process.binary`, `node.nick`, or `media.name` from node properties to build `app_name (node_name)` stream labels, to achieve event-driven state tracking and operations without spawning a process per object or action, accepting a 500 ms "fight window" so relative volume changes have a known starting point and stream labels that depend on the properties each stream publishes.
+In the context of listing, monitoring, and controlling volume, mute, and stream routing, facing non-persistent numeric PipeWire IDs and process-spawn overhead of CLI tools, we decided for native `pipewire` crate operations keyed by persisted `node.name` (exact name or numeric ID only), to achieve reboot-stable mappings without shelling out, accepting substring search restricted to UI pickers and 500 ms "fight windows" for volume, mute, and route toggles to bridge propagation delays.
 
-### Stable PipeWire Object References and Unknown Volume Semantics
+### Volume as Option and Stream Labels
 
-In the context of configured PipeWire mappings breaking on every reboot because numeric ids change, and relative encoder changes jumping to 100% for objects without parser-reported volume, facing non-persistent references and fabricated baseline values, we decided for persisting stable node names instead of numeric ids and making volume an `Option<f64>`, with node listeners providing live volume/mute for streams and filters to achieve reboot-proof mappings and correct relative volume changes, accepting that legacy numeric ids are not auto-migrated and filters/streams carry `None` volume until a Props event or probe provides the real value.
+In the context of controlling objects before PipeWire reports their volume, facing jumps caused by fabricated baselines, we decided for modeling volume as `Option<f64>` and building `app_name (node_name)` labels from node properties, to achieve safe relative volume changes and readable stream names, accepting that volume is `None` (and relative changes skipped) until reported and labels depend on published properties.
 
 ### Device Route Writes for Hardware Endpoints
 
-In the context of volume and mute actions targeting physical endpoints (ALSA sinks and sources), facing the session manager and desktop settings UI reading the endpoint volume/mute from the Device's active Route while midi-does wrote only the node's Props (so hardware changes were audible but invisible in the UI), we decided for also writing the target Device's active Route whenever a volume or mute change targets a node backed by a device route, to achieve a single source of truth between midi-does and the session manager, accepting Device tracking (device id plus `card.profile.device` read from node `info` events, since it is absent from registry global props) and redundant node-Props plus route writes that keep audio and UI in sync.
+In the context of volume/mute changes on physical sinks and sources, facing desktop audio settings reading endpoint state from the Device's active Route while node Props writes alone were only audible, we decided for writing both node Props and the direction-matched Device Route (keyed by `card.profile.device`), to achieve agreement between audio hardware and session-manager UI, accepting redundant writes and cached route metadata that must be kept fresh across profile changes.
+
+### PipeWire Lifecycle and Event-Driven Snapshots
+
+In the context of a long-running PipeWire client surviving daemon restarts, facing reference leaks, missed shutdowns, and idle timer churn, we decided for core-handshake liveness (`info`/`done`), `Weak` listener handles, a shared shutdown flag checked during retry sleeps, change-driven snapshots coalesced over 5 ms, and commands delivered via `pipewire::channel` attached to the main loop, to achieve bounded shutdown joins and zero idle timer wakeups, accepting 5 ms coalescing latency and event-driven code paths that must be verified on live PipeWire.
+
+### Routing Sources into Sinks
+
+In the context of wiring microphones or playback streams into sinks for mixing, facing the need for virtual-microphone routing without new node types, we decided for allowing sources or playback streams on the source side while keeping sinks as destinations, to achieve flexible input-to-sink links, accepting that capture streams (output-port-less clients classified as streams) are excluded and links are limited to output-to-input.
 
 ---
 
@@ -74,29 +90,35 @@ In the context of volume and mute actions targeting physical endpoints (ALSA sin
 
 ### TOML Configuration at XDG_CONFIG_HOME
 
-In the context of persisting device mappings and control assignments, facing the need for a configuration format and location, we decided for TOML stored at `$XDG_CONFIG_HOME/midi-does/config.toml` to achieve human-readable, editable configuration in the standard user config location, accepting no auto-generation of default configs, no file watching, and the requirement to restart the app to pick up external edits.
+In the context of persisting mappings where users can also hand-edit config, facing the need for a human-readable format in a standard location, we decided for TOML at `$XDG_CONFIG_HOME/midi-does/config.toml`, to achieve familiar, inspectable configuration, accepting no file watching (external edits require restart).
+
+### Config Validation and Write Safety
+
+In the context of guarding hand-edited or broken config files, facing silent data loss when defaults overwrote unparsable files, we decided for validating MIDI ranges and unique non-empty labels/layers/device keys on load, refusing all saves after a load failure until restart, and writing dirty-only saves atomically with a `.toml.bak` backup, to achieve loss-resistant persistence, accepting that legacy configs with out-of-range values must be fixed manually and that comments/unknown fields are not preserved on save.
 
 ### Hardware/Software Split
 
-In the context of representing real-world MIDI controllers and giving users maximum flexibility, facing a configuration model that conflated physical device properties with behavioral mappings, we decided for splitting device configuration into hardware and software to achieve a clean separation of concerns, accepting a breaking config format change.
+In the context of supporting multiple layers on physical controllers, facing duplication between physical layout and behavior, we decided for device-level hardware definitions (grid, icon type/position/span, inputs, outputs) shared across layers and per-layer software (icon label, signal actions, feedback entries, `visual_source`) with runtime-only per-device active layers, to achieve multi-layer mappings without duplicating hardware, accepting a layer-based config schema and label-based references.
 
-Hardware models the physical device once and is shared across all layers: the grid dimensions, each control's type (button, knob, fader, encoder), its grid position and size, and its MIDI inputs and outputs. Software captures everything the user wants to do, per layer and per control: a display label, one or more actions per input, a source per output, and a source driving the control's faceplate visual. Layers multiply the mapping surface without duplicating the hardware definition.
+### Reference Cascades on Rename
 
-Consequences folded in from earlier decisions: icon placement, type, spans, inputs, and outputs live at the device level rather than per layer; the icon label lives in per-layer software so the same control can show a different name per layer; and the active layer is tracked per device (runtime-only, initialized to the first layer, not persisted) so MIDI dispatch and bank operations stay correct across multiple controllers.
+In the context of allowing users to rename layers and hardware input/output labels in the UI, facing orphaned references when strings were used as identifiers, we decided for cascading renames through `SelectLayer`, `LayerActive`, `HardwareInput`, signal entries, and feedback entries while rejecting empty or duplicate labels, to achieve non-breaking edits, accepting full-tree reference rewriting on every rename.
 
 ---
 
 ## Threading & Events
 
-### Channel-Based Threading with 33 ms Polling
+### Event-Driven Channel Subscriptions
 
-In the context of communicating MIDI and PipeWire events from background threads to the Iced GUI event loop, facing the choice between sync and async channel approaches, we decided for `std::sync::mpsc` channels drained every 33 ms via `iced::time::every` to achieve a zero-dependency solution, accepting ~0.1% CPU overhead from polling the empty channels.
+In the context of delivering background events to Iced while hidden, facing idle GUI CPU from 33 ms `Tick` redraws, we decided for Iced `Subscription` streams bridged from `std::sync::mpsc` by blocking forwarder threads plus timers only for hotplug, dirty autosave, or active `Blink`/`Custom` jobs, to achieve event-driven delivery and near-zero idle GUI CPU without new dependencies, accepting one forwarder thread per channel.
 
-### Off-Thread Feedback Evaluation
+### Off-Thread Feedback Lanes
 
-In the context of feedback sources spawning subprocesses (`Source::Custom`) and freezing the GUI when evaluated synchronously, and feedback being re-evaluated on every PipeWire snapshot (every 50 ms) then applied to hardware outputs, facing the need for non-blocking evaluation without an unbounded backlog or redundant hardware writes, we decided for a dedicated worker thread fed by a latest-snapshot-wins bus (one pending slot each for feedback and visuals) with results delivered back on the 33 ms tick, and per-control value-change detection comparing against the last-sent result instead of a time-based rate limit, to achieve prompt feedback latency with immediate updates on change and zero redundant SysEx/CC writes, accepting a worker round-trip plus command runtime latency, a 1 s timeout on `Source::Custom` shell commands, and a per-control `HashMap` of last-sent results.
+In the context of updating hardware feedback and faceplate visuals, facing slow shell scripts stalling unrelated outputs, we decided for three latest-snapshot-wins lanes (pure feedback, pure visual, and a two-slot custom shell lane) and for pausing `visual_source` jobs while the window is closed, to achieve immediate built-in evaluation with no unbounded backlog, accepting three worker threads and deferred custom results.
 
-The worker drains both pending slots together each cycle rather than prioritizing feedback, because a feedback slot continuously refilled every 50 ms by the PipeWire publish loop would otherwise starve the visuals slot while a slow `Source::Custom` feedback command holds the worker thread, leaving the faceplate in its neutral state indefinitely.
+### Feedback Output Reconciliation and Ordering
+
+In the context of applying asynchronous worker results to physical MIDI outputs, facing stale LEDs after layer switches, mapping removals, or late in-flight evaluations, we decided for caching only confirmed sends by `(HardwareOutput, result)`, deduplicating jobs per output (last entry wins), ordering results by monotonic sequence numbers, and sending explicit neutral values to unmapped or retargeted outputs, to achieve hardware displays that match active config state, accepting per-control tracking maps and neutral writes on transitions.
 
 ---
 
@@ -104,35 +126,30 @@ The worker drains both pending slots together each cycle rather than prioritizin
 
 ### Shell Command Execution with Variable Substitution
 
-In the context of running user-defined shell commands triggered by MIDI events with access to the MIDI value, facing the need to execute arbitrary commands, we decided for `$SHELL -c` with `$RAW_VALUE`, `$NORM_VALUE`, and `$BANK_OFFSET` variable substitution to achieve command syntax matching the user's own terminal environment, accepting fire-and-forget execution with no output capture (for actions), no timeout or lifecycle management, and the risk of shell injection from user-controlled data. Built-in audio operations are performed through the native PipeWire API, never through a shell.
+In the context of triggering user shell commands from MIDI events, facing flexible value passing and process leaks in a background daemon, we decided for `<shell> -c` (optional `shell` override, default `$SHELL`) with token-aware `$RAW_VALUE`, `$NORM_VALUE`, and `$BANK_OFFSET` (and `${...}` forms), per-child waiter threads, and a 32-process concurrency cap, to achieve zombie-free command execution, accepting no output capture, no action timeout, and shell-injection risk from user command templates.
 
-### Routing Sources into Sinks
+### Sequential Multi-Action Execution
 
-In the context of the Route Stream action and the RouteActive feedback source, facing the need to wire a hardware input (e.g. a microphone) into a virtual sink for mixing, we decided for allowing sources on the source side of the link while keeping sinks as the only destination, to achieve virtual-microphone setups without new node types, accepting that routing remains restricted to output-to-input links (a hardware mic cannot be a destination, since it exposes only output ports).
-
----
-
-## Feedback & Visuals
+In the context of binding several actions to one MIDI input, facing ambiguous ordering for state-changing actions like layer switches, we decided for executing actions sequentially in list order with `SelectLayer` applied at its position, to achieve predictable action ordering, accepting that actions listed after `SelectLayer` operate in the newly active layer and built-in audio actions always run natively through PipeWire rather than a shell.
 
 ### Unified Source Abstraction
 
-In the context of feedback outputs, visual sources, and conditional logic all needing to produce values from PipeWire state, MIDI input, or user-defined expressions, facing the need for a single, composable value-producing abstraction (earlier attempts used recursive rule trees that had type-mismatch bugs between rule results and output kinds, and `And`/`Or`/`Not` combinators with no working UI editor), we decided for one `Source` enum used everywhere — feedback entries, per-icon `visual_source`, and `If` condition operands and branches — with each feedback entry mapping directly to an output and the logical combinators removed, to achieve one source language with one editor widget, recursive composability, and no mismatch bugs or dead-end conditions created through the UI, accepting a breaking config format change and that all sources evaluate to a single text result that the consumer interprets by kind (boolean for LEDs, numeric for rings, text for scribble strips).
+In the context of feedback, visuals, and conditions all needing values, facing type mismatches in earlier rule trees, we decided for one text-valued `Source` enum used for feedback, `visual_source`, and `If` operands/branches and neglected typed rule trees and `And`/`Or`/`Not` combinators, to achieve one editor widget and recursive composability, accepting consumer-specific text interpretation and config schema changes, because earlier typed rules repeatedly mismatched output kinds.
 
 Source types:
+- **Leaf state:** `Volume`, `Muted`, `RouteActive`, `LayerActive`, `Bank`.
+- **Literal / input / shell:** `Direct`, `HardwareInput` (0.0–1.0 normalized), `Custom` (shell stdout).
+- **Composition:** `If` (comparison of two sources, recursive branches), `RingRange` (linear map to `min`–`max` normalized to 0.0–1.0 without input clamping), `Blink` (alternates two sources on an interval).
 
-- **Leaf sources** querying PipeWire or layer state: `Volume`, `Muted`, `RouteActive`, `LayerActive`, `Bank`.
-- **Custom** — a user-defined shell command whose stdout becomes the source value, enabling anything the built-in sources cannot express.
-- **Direct** — a literal fixed value typed by the user: a boolean (`true`/`false`), a number (e.g. `0.75`), or a string (e.g. `"MUTE"`). Always evaluates to itself.
-- **HardwareInput** — the most recent raw MIDI value on any input of the same control, normalized to 0.0–1.0, so a control's visual or feedback can mirror its own input.
-- **If** — a recursive conditional source with three parts: `condition` (two sources compared with numeric/string operators), `then` (a source evaluated when the comparison is true), and `else` (a source evaluated when false). Because `If` is itself a source, it can be nested inside another `If`'s then/else or condition operands, forming arbitrarily deep logic trees.
-- **RingRange** — linearly maps a source value into an output range (`min`–`max`) and normalizes it to 0.0–1.0 for LED ring outputs. The source value is not clamped: values below 0.0 or above 1.0 extrapolate linearly below `min` or above `max`.
-- **Blink** — alternates between two sources at a configurable interval.
+Icons render from `visual_source` only (neutral when unset), never raw MIDI directly.
 
-Faceplate icons render exclusively from their own `visual_source`, never from the raw MIDI value, so a control's visual reflects configured audio/layer state and shares the same source language as its feedback; icons without a visual source render in their neutral state.
+### Custom Script Refresh Rate and Shell Selection
+
+In the context of `Source::Custom` sources running far more often than scripts change, facing costly shell startups (especially `fish`) and dialect mismatches, we decided for a TTL cache keyed by `(resolved_shell, command)` (default 400 ms, `interval_ms` min 100 ms) plus optional `shell` overrides on `Custom` and `RunCommand`, to achieve drastically fewer shell spawns and free choice of script dialect, accepting values stale up to the TTL and scripts needing matching syntax.
 
 ### Scribble Strip and LED Ring Feedback via SysEx
 
-In the context of MCU controllers having scribble strip LCDs and V-Pot LED rings, facing the need for feedback output, we decided for `Scribble` and `LedRing` output kinds using MCU SysEx (`F0 00 00 66 14 …`), with `LedRingCc` via standard CC as a fallback, to achieve 7-character × 2 line ASCII display and LED ring positioning, accepting that Pan/Fan/Spread modes are not implemented and non-ASCII characters are replaced with spaces.
+In the context of driving MCU scribble strips and V-Pot rings, facing vendor-specific display protocols, we decided for MCU SysEx (`F0 00 00 66 14 …`, index stored in output `channel` 0–7, ring values 0–127) for `Scribble` and `LedRing` and standard CC (`LedRingCc`) for non-MCU rings, to achieve display and ring feedback without per-device drivers, accepting printable-ASCII-only 7×2 text and unimplemented Pan/Fan/Spread ring modes.
 
 ---
 
@@ -140,4 +157,12 @@ In the context of MCU controllers having scribble strip LCDs and V-Pot LED rings
 
 ### Automated CI, Releases, and Packaging
 
-In the context of shipping a desktop application to Linux users and keeping code quality consistent, facing a manual release and distribution process, we decided for a Conventional-Commits-driven automation stack (git hooks, GitHub Actions CI, cargo-deny, git-cliff, and cargo-deb/cargo-generate-rpm packaging) producing per-release `.deb`, `.rpm`, and Nix flake recipe artifacts, to achieve reproducible checks and easy installation across Debian/Ubuntu, Fedora/openSUSE, and NixOS, accepting more moving parts in CI, a commit-message convention, and build-time maintenance of packaging metadata in `Cargo.toml` and the flake.
+In the context of shipping a Linux desktop app across distributions and NixOS, facing manual releases, we decided for Conventional-Commit hooks, git-cliff, and CI checks (fmt, clippy, `--locked` tests, rustdoc, machete, cargo-deny) producing raw binaries, `.deb`/`.rpm` packages, and a complete source + flake Nix tarball, to achieve reproducible releases across Debian, Fedora/openSUSE, and NixOS, accepting CI maintenance and build-time metadata duplication.
+
+### SemVer Bumping and Pre-1.0 Breakage Policy
+
+In the context of Conventional-Commit-driven releases below version 1.0, facing major-version bumps from `BREAKING CHANGE` footers, we decided for excluding `chore`/`docs`/`ci`/`test`/`style`/`build` from bumps and shipping pre-1.0 breaking changes in minor `feat` releases, to achieve predictable 0.x versioning, accepting minor bumps for pre-1.0 breaking changes and non-release-triggering documentation commits.
+
+### Nix License and Recipe Packaging
+
+In the context of distributing a Nix package under Hippocratic License 3.0, facing incorrect free-license labeling and incomplete recipe tarballs, we decided for marking the flake license `free = false` and bundling full sources plus `flake.nix`/`flake.lock` in release tarballs, to achieve accurate license handling and offline-extractable `nix build`, accepting a larger tarball than a flake-only archive.

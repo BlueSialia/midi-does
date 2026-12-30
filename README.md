@@ -125,7 +125,7 @@ These instructions will get you a copy of the project up and running on your loc
 
 - Rust 1.99.1 ([rustup](https://rustup.rs) or [mise](https://mise.jdx.dev))
 - Nix with flakes enabled (optional, for the reproducible development shell)
-- **System libraries**: `pipewire`, `alsa-lib`, `udev`, `vulkan-loader`, `libxkbcommon`, `libx11`, `libxcb`, `libxcursor`, `libxrandr`, `libxi`, `libxext`, `libxinerama`, `libxxf86vm`, `wayland`, `dbus`, `libclang`, plus `pkg-config`
+- **System libraries**: `pipewire`, `alsa-lib`, `udev`, `vulkan-loader`, `libxkbcommon`, `libx11`, `libxcb`, `libxcursor`, `libxrandr`, `libxi`, `libxext`, `libxinerama`, `libxxf86vm`, `wayland`, `libclang`, plus `pkg-config`
 - A running **PipeWire** session
 - A **MIDI controller** connected to your system (ALSA MIDI)
 
@@ -212,7 +212,7 @@ cargo fmt --all -- --check
 
 ## Install
 
-Each GitHub release includes a `.deb`, a `.rpm`, and the raw binary, along with a Nix recipe for Nix users.
+Each GitHub release includes a `.deb`, a `.rpm`, the raw binary, and a `midi-does-<version>-nix.tar.gz` Nix source snapshot containing the full sources and `flake.nix`/`flake.lock`.
 
 If you want to build and install from source then:
 
@@ -236,10 +236,6 @@ install -Dm 644 assets/midi-does.svg \
 ```
 
 The desktop entry launches `midi-does` from `$PATH` and uses the `midi-does` icon name, so both the binary and the icons must be installed as shown above.
-
-The app reads its configuration from `$XDG_CONFIG_HOME/midi-does/config.toml` (typically `~/.config/midi-does/config.toml`). No other files are created at runtime.
-
-`configs/x-touch mini.toml` is a complete example device configuration (an X-TOUCH MINI mapping). Copy it to your config path as a starting point, e.g. `cp "configs/x-touch mini.toml" ~/.config/midi-does/config.toml`.
 
 ## Built With
 
