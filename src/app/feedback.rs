@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::config::{ControlRef, HardwareDef, HardwareOutput, OutputKind, SoftwareDef, Source};
 use crate::midi::MidiOutputHandle;
@@ -9,9 +10,11 @@ use super::App;
 
 mod eval;
 
+#[cfg(test)]
+use eval::evaluate_source_with_context;
 use eval::{
-    EvalContext, build_led_ring_sysex, build_scribble_sysex, evaluate_source_with_context,
-    interpret_feedback, ring_value, visual_value,
+    CustomCache, EvalContext, build_led_ring_sysex, build_scribble_sysex,
+    evaluate_source_with_cache, interpret_feedback, ring_value, visual_value,
 };
 
 pub(super) const MCU_SYSEX_HEADER: &[u8] = &[0xF0, 0x00, 0x00, 0x66, 0x14];
@@ -58,11 +61,13 @@ pub(super) struct VisualJob {
 
 #[derive(Debug, Clone)]
 pub(super) struct VisualResultOut {
+    pub(super) seq: u64,
     pub(super) device: String,
     pub(super) hardware_id: String,
     pub(super) value: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct EvalEnv {
     pub(super) pw_objects: Arc<Vec<PwObject>>,
     pub(super) pw_link_edges: Arc<Vec<(String, String)>>,
@@ -70,77 +75,170 @@ pub(super) struct EvalEnv {
 }
 
 pub(super) struct FeedbackEval {
+    pub(super) seq: u64,
     pub(super) env: EvalEnv,
     pub(super) jobs: Vec<FeedbackJob>,
 }
 
 pub(super) struct VisualEval {
+    pub(super) seq: u64,
     pub(super) env: EvalEnv,
     pub(super) jobs: Vec<VisualJob>,
 }
 
-/// Pending evals drained from the bus in one cycle. Both slots are taken
-/// together so a busy feedback slot can never starve the visuals slot.
-struct EvalRequest {
+/// Generic latest-snapshot-wins slot for pure (non-shell) evaluation lanes.
+pub(super) struct LatestLane<T> {
+    state: Mutex<LaneState<T>>,
+    cv: Condvar,
+}
+
+struct LaneState<T> {
+    pending: Option<T>,
+    shutdown: bool,
+}
+
+impl<T> LatestLane<T> {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LaneState {
+                pending: None,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(super) fn send(&self, value: T) {
+        let mut s = self.state.lock().unwrap();
+        if s.shutdown {
+            return;
+        }
+        s.pending = Some(value);
+        self.cv.notify_one();
+    }
+
+    pub(super) fn clear(&self) {
+        self.state.lock().unwrap().pending = None;
+    }
+
+    pub(super) fn recv(&self) -> Option<T> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.shutdown {
+                return None;
+            }
+            if let Some(value) = s.pending.take() {
+                return Some(value);
+            }
+            s = self.cv.wait(s).unwrap();
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.shutdown = true;
+        s.pending = None;
+        self.cv.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self) -> bool {
+        self.state.lock().unwrap().pending.is_some()
+    }
+}
+
+struct CustomRequest {
     feedback: Option<FeedbackEval>,
     visuals: Option<VisualEval>,
 }
 
-/// A latest-snapshot-wins bus with one slot for feedback and one for visuals.
-/// Writing overwrites the pending slot; the worker drains both slots together
-/// each cycle so neither type of eval can starve the other, and always
-/// evaluates the freshest snapshot without accumulating a backlog.
-pub(super) struct FeedbackBus {
-    state: Mutex<FeedbackBusState>,
-    cv: Condvar,
-}
-
-#[derive(Default)]
-struct FeedbackBusState {
+struct CustomBusState {
     feedback: Option<FeedbackEval>,
     visuals: Option<VisualEval>,
     shutdown: bool,
 }
 
-impl FeedbackBus {
+/// Two-slot latest-snapshot-wins bus for jobs containing `Source::Custom`.
+/// Both producer streams coexist without overwriting each other, and pure
+/// lanes never block behind shell commands.
+pub(super) struct CustomBus {
+    state: Mutex<CustomBusState>,
+    cv: Condvar,
+}
+
+impl CustomBus {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(FeedbackBus {
-            state: Mutex::new(FeedbackBusState::default()),
+        Arc::new(Self {
+            state: Mutex::new(CustomBusState {
+                feedback: None,
+                visuals: None,
+                shutdown: false,
+            }),
             cv: Condvar::new(),
         })
     }
 
     pub(super) fn send_feedback(&self, eval: FeedbackEval) {
-        let mut state = self.state.lock().unwrap();
-        state.feedback = Some(eval);
+        let mut s = self.state.lock().unwrap();
+        if s.shutdown {
+            return;
+        }
+        s.feedback = Some(eval);
         self.cv.notify_one();
     }
 
     pub(super) fn send_visuals(&self, eval: VisualEval) {
-        let mut state = self.state.lock().unwrap();
-        state.visuals = Some(eval);
+        let mut s = self.state.lock().unwrap();
+        if s.shutdown {
+            return;
+        }
+        s.visuals = Some(eval);
         self.cv.notify_one();
+    }
+
+    pub(super) fn clear_feedback(&self) {
+        self.state.lock().unwrap().feedback = None;
+    }
+
+    pub(super) fn clear_visuals(&self) {
+        self.state.lock().unwrap().visuals = None;
+    }
+
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.state.lock().unwrap().shutdown
+    }
+
+    fn recv(&self) -> Option<CustomRequest> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.shutdown {
+                return None;
+            }
+            let feedback = s.feedback.take();
+            let visuals = s.visuals.take();
+            if feedback.is_some() || visuals.is_some() {
+                return Some(CustomRequest { feedback, visuals });
+            }
+            s = self.cv.wait(s).unwrap();
+        }
     }
 
     pub(super) fn shutdown(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.shutdown = true;
+        let mut s = self.state.lock().unwrap();
+        s.shutdown = true;
+        s.feedback = None;
+        s.visuals = None;
         self.cv.notify_one();
     }
 
-    fn recv(&self) -> Option<EvalRequest> {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if state.shutdown {
-                return None;
-            }
-            let feedback = state.feedback.take();
-            let visuals = state.visuals.take();
-            if feedback.is_some() || visuals.is_some() {
-                return Some(EvalRequest { feedback, visuals });
-            }
-            state = self.cv.wait(state).unwrap();
-        }
+    #[cfg(test)]
+    pub(super) fn has_pending_feedback(&self) -> bool {
+        self.state.lock().unwrap().feedback.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_visuals(&self) -> bool {
+        self.state.lock().unwrap().visuals.is_some()
     }
 }
 
@@ -152,6 +250,7 @@ pub(super) enum FeedbackOutput {
 
 #[derive(Debug, Clone)]
 pub(super) struct FeedbackResultOut {
+    pub(super) seq: u64,
     pub(super) device: String,
     pub(super) hardware_id: String,
     pub(super) output_label: String,
@@ -166,24 +265,90 @@ pub(super) enum FeedbackResult {
     Scribble(String, String),
 }
 
+fn same_destination(a: &HardwareOutput, b: &HardwareOutput) -> bool {
+    a.kind == b.kind && a.channel == b.channel && a.number == b.number
+}
+
+/// Whether an incoming worker result still corresponds to a live feedback job
+/// for the same physical output destination. Guards against in-flight worker
+/// results resurrecting outputs that were cleared after the job was submitted.
+pub(super) fn is_current_feedback_result(
+    driven: &HashMap<ControlRef, HardwareOutput>,
+    key: &ControlRef,
+    output: &HardwareOutput,
+) -> bool {
+    driven
+        .get(key)
+        .is_some_and(|current| same_destination(current, output))
+}
+
+/// Monotonic evaluation ordering guard: rejects results from an older pass
+/// once a newer pass has already produced a result for the same control.
+/// Returns `true` and records `seq` when the result may be applied.
+pub(super) fn accept_seq<K: std::hash::Hash + Eq>(
+    seen: &mut HashMap<K, u64>,
+    key: K,
+    seq: u64,
+) -> bool {
+    match seen.get(&key) {
+        Some(&prev) if seq < prev => false,
+        _ => {
+            seen.insert(key, seq);
+            true
+        }
+    }
+}
+
+pub(super) fn should_write_feedback(
+    last_sent: &HashMap<ControlRef, (HardwareOutput, FeedbackResult)>,
+    key: &ControlRef,
+    output: &HardwareOutput,
+    result: &FeedbackResult,
+) -> bool {
+    match last_sent.get(key) {
+        Some((prev_out, prev_res)) => !same_destination(prev_out, output) || prev_res != result,
+        None => true,
+    }
+}
+
+/// Returns previously driven outputs that are no longer desired or whose
+/// destination changed, so callers can write a neutral value to them.
+pub(super) fn stale_feedback_clears(
+    previous_driven: &HashMap<ControlRef, HardwareOutput>,
+    desired: &HashMap<ControlRef, HardwareOutput>,
+) -> Vec<(ControlRef, HardwareOutput)> {
+    let mut clears: Vec<(ControlRef, HardwareOutput)> = previous_driven
+        .iter()
+        .filter(|(key, prev_out)| match desired.get(*key) {
+            Some(next_out) => !same_destination(prev_out, next_out),
+            None => true,
+        })
+        .map(|(k, o)| (k.clone(), o.clone()))
+        .collect();
+    clears.sort_by(|a, b| {
+        (&a.0.device, &a.0.hardware, &a.0.label).cmp(&(&b.0.device, &b.0.hardware, &b.0.label))
+    });
+    clears
+}
+
 pub(super) fn apply_feedback_to_handle(
     handle: &mut MidiOutputHandle,
     output: &HardwareOutput,
     result: &FeedbackResult,
-) {
+) -> bool {
     match (result, output.kind) {
         (FeedbackResult::Led(on), OutputKind::Led) => {
             let vel: u8 = if *on { 127 } else { 0 };
-            handle.send_note(output.channel, output.number, vel);
+            handle.send_note(output.channel, output.number, vel)
         }
         (FeedbackResult::LedRing(value), OutputKind::LedRing) => {
-            handle.send_sysex(&build_led_ring_sysex(*value, output.channel));
+            handle.send_sysex(&build_led_ring_sysex(*value, output.channel))
         }
         (FeedbackResult::LedRing(value), OutputKind::LedRingCc) => {
-            handle.send_cc(output.channel, output.number, ring_value(*value));
+            handle.send_cc(output.channel, output.number, ring_value(*value))
         }
         (FeedbackResult::Scribble(l1, l2), OutputKind::Scribble) => {
-            handle.send_sysex(&build_scribble_sysex(l1, l2, output.channel));
+            handle.send_sysex(&build_scribble_sysex(l1, l2, output.channel))
         }
         _ => {
             log::warn!(
@@ -191,63 +356,120 @@ pub(super) fn apply_feedback_to_handle(
                 result,
                 output.kind
             );
+            false
         }
     }
 }
 
-pub(super) fn feedback_worker(
-    bus: Arc<FeedbackBus>,
+pub(super) fn neutral_feedback_result(kind: OutputKind) -> FeedbackResult {
+    match kind {
+        OutputKind::Led => FeedbackResult::Led(false),
+        OutputKind::LedRing | OutputKind::LedRingCc => FeedbackResult::LedRing(0.0),
+        OutputKind::Scribble => FeedbackResult::Scribble(String::new(), String::new()),
+    }
+}
+
+fn run_feedback_jobs(eval: &FeedbackEval, cache: &mut CustomCache) -> Vec<FeedbackResultOut> {
+    let mut results = Vec::with_capacity(eval.jobs.len());
+    for job in &eval.jobs {
+        let context = job.base.context(&eval.env);
+        let line1 = evaluate_source_with_cache(&job.source, &context, cache);
+        let line2 = job
+            .line2_source
+            .as_ref()
+            .map(|s| evaluate_source_with_cache(s, &context, cache))
+            .unwrap_or_default();
+        let result = interpret_feedback(job.output.kind, &line1, &line2);
+        results.push(FeedbackResultOut {
+            seq: eval.seq,
+            device: job.base.device.clone(),
+            hardware_id: job.base.hardware_id.clone(),
+            output_label: job.output_label.clone(),
+            output: job.output.clone(),
+            result,
+        });
+    }
+    results
+}
+
+fn run_visual_jobs(eval: &VisualEval, cache: &mut CustomCache) -> Vec<VisualResultOut> {
+    let mut results = Vec::with_capacity(eval.jobs.len());
+    for job in &eval.jobs {
+        let context = job.base.context(&eval.env);
+        let text = evaluate_source_with_cache(&job.source, &context, cache);
+        results.push(VisualResultOut {
+            seq: eval.seq,
+            device: job.base.device.clone(),
+            hardware_id: job.base.hardware_id.clone(),
+            value: visual_value(&text),
+        });
+    }
+    results
+}
+
+/// Fast pure-feedback lane worker: only in-memory sources, returns results
+/// immediately so hardware LEDs are never delayed behind shell commands.
+pub(super) fn pure_feedback_worker(
+    lane: Arc<LatestLane<FeedbackEval>>,
     out_tx: std::sync::mpsc::Sender<FeedbackOutput>,
 ) {
-    while let Some(EvalRequest { feedback, visuals }) = bus.recv() {
-        if let Some(FeedbackEval { env, jobs }) = feedback {
-            run_guarded(|| {
-                let mut results = Vec::with_capacity(jobs.len());
-                for job in jobs {
-                    let context = job.base.context(&env);
-                    let line1 = evaluate_source_with_context(&job.source, &context);
-                    let line2 = job
-                        .line2_source
-                        .as_ref()
-                        .map(|s| evaluate_source_with_context(s, &context))
-                        .unwrap_or_default();
-                    let result = interpret_feedback(job.output.kind, &line1, &line2);
-                    results.push(FeedbackResultOut {
-                        device: job.base.device,
-                        hardware_id: job.base.hardware_id,
-                        output_label: job.output_label,
-                        output: job.output,
-                        result,
-                    });
-                }
-                let _ = out_tx.send(FeedbackOutput::Feedback(results));
-            });
+    let mut scratch = CustomCache::default();
+    while let Some(eval) = lane.recv() {
+        let results = run_guarded(|| run_feedback_jobs(&eval, &mut scratch)).unwrap_or_default();
+        if !results.is_empty() {
+            let _ = out_tx.send(FeedbackOutput::Feedback(results));
         }
+    }
+}
 
-        if let Some(VisualEval { env, jobs }) = visuals {
-            run_guarded(|| {
-                let mut results = Vec::with_capacity(jobs.len());
-                for job in jobs {
-                    let context = job.base.context(&env);
-                    let text = evaluate_source_with_context(&job.source, &context);
-                    results.push(VisualResultOut {
-                        device: job.base.device,
-                        hardware_id: job.base.hardware_id,
-                        value: visual_value(&text),
-                    });
-                }
+/// Fast pure-visual lane worker: faceplate visuals only, never blocked by
+/// hardware feedback or custom shell jobs.
+pub(super) fn pure_visual_worker(
+    lane: Arc<LatestLane<VisualEval>>,
+    out_tx: std::sync::mpsc::Sender<FeedbackOutput>,
+) {
+    let mut scratch = CustomCache::default();
+    while let Some(eval) = lane.recv() {
+        let results = run_guarded(|| run_visual_jobs(&eval, &mut scratch)).unwrap_or_default();
+        if !results.is_empty() {
+            let _ = out_tx.send(FeedbackOutput::Visuals(results));
+        }
+    }
+}
+
+/// Custom shell lane worker: runs jobs containing `Source::Custom` with a
+/// shared TTL cache (deduplicating identical commands and avoiding shell
+/// re-spawns while cached). Results merge into app state independently.
+pub(super) fn custom_worker(bus: Arc<CustomBus>, out_tx: std::sync::mpsc::Sender<FeedbackOutput>) {
+    let mut cache = CustomCache::default();
+    while let Some(request) = bus.recv() {
+        if let Some(eval) = request.feedback {
+            let results = run_guarded(|| run_feedback_jobs(&eval, &mut cache)).unwrap_or_default();
+            if !results.is_empty() {
+                let _ = out_tx.send(FeedbackOutput::Feedback(results));
+            }
+        }
+        if bus.is_shutdown() {
+            break;
+        }
+        if let Some(eval) = request.visuals {
+            let results = run_guarded(|| run_visual_jobs(&eval, &mut cache)).unwrap_or_default();
+            if !results.is_empty() {
                 let _ = out_tx.send(FeedbackOutput::Visuals(results));
-            });
+            }
         }
     }
 }
 
 /// Run a single evaluation pass, logging (but not propagating) any panic so a
-/// failing feedback pass cannot drop a concurrently pending visuals pass.
-fn run_guarded(action: impl FnOnce()) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
-    if result.is_err() {
-        log::error!("feedback worker recovered from a panic");
+/// failing pass cannot kill a worker thread or drop concurrent batches.
+fn run_guarded<T>(action: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            log::error!("feedback worker recovered from a panic");
+            None
+        }
     }
 }
 
@@ -325,45 +547,100 @@ impl App {
         }
     }
 
+    fn next_eval_seq(&mut self) -> u64 {
+        self.eval_seq = self.eval_seq.wrapping_add(1);
+        self.eval_seq
+    }
+
     pub(super) fn send_feedback(&mut self) {
-        self.send_feedback_for_device_inner(None);
-    }
-
-    pub(super) fn send_feedback_for_device(&mut self, device: &str) {
-        self.send_feedback_for_device_inner(Some(device));
-    }
-
-    fn send_feedback_for_device_inner(&mut self, only_device: Option<&str>) {
-        let snap = self.eval_snapshot();
+        let seq = self.next_eval_seq();
+        let env = self.eval_snapshot();
         let mut jobs: Vec<FeedbackJob> = Vec::new();
+        let mut positions: HashMap<ControlRef, usize> = HashMap::new();
 
         self.for_each_active_software(|base, hw, software| {
-            if only_device.is_some_and(|device| device != base.device.as_str()) {
-                return;
-            }
             for fe in &software.feedback_entries {
                 let Some(output) = hw.outputs.iter().find(|o| o.label == fe.output) else {
                     continue;
                 };
-                jobs.push(FeedbackJob {
+                let key = ControlRef::new(&base.device, &hw.id, &output.label);
+                let job = FeedbackJob {
                     base: base.clone(),
                     output_label: fe.output.clone(),
                     output: output.clone(),
                     source: fe.source.clone(),
                     line2_source: fe.line2_source.clone(),
-                });
+                };
+                // At most one job per physical output: last entry wins in config
+                // order, and pure/custom lanes can never race for the same output.
+                if let Some(&idx) = positions.get(&key) {
+                    jobs[idx] = job;
+                } else {
+                    positions.insert(key, jobs.len());
+                    jobs.push(job);
+                }
             }
         });
+        let desired: HashMap<ControlRef, HardwareOutput> = jobs
+            .iter()
+            .map(|j| {
+                (
+                    ControlRef::new(&j.base.device, &j.base.hardware_id, &j.output_label),
+                    j.output.clone(),
+                )
+            })
+            .collect();
 
-        if jobs.is_empty() {
-            return;
+        for (key, prev_out) in stale_feedback_clears(&self.driven_feedback_outputs, &desired) {
+            if let Some(handle) = self.output_handles.get_mut(&key.device) {
+                apply_feedback_to_handle(
+                    handle,
+                    &prev_out,
+                    &neutral_feedback_result(prev_out.kind),
+                );
+            }
+            self.last_feedback_sent.remove(&key);
         }
-        self.feedback_bus
-            .send_feedback(FeedbackEval { env: snap, jobs });
+        self.driven_feedback_outputs = desired;
+
+        let (custom_jobs, pure_jobs): (Vec<FeedbackJob>, Vec<FeedbackJob>) =
+            jobs.into_iter().partition(|j| {
+                j.source.has_custom() || j.line2_source.as_ref().is_some_and(Source::has_custom)
+            });
+
+        if pure_jobs.is_empty() {
+            self.pure_feedback_lane.clear();
+        } else {
+            self.pure_feedback_lane.send(FeedbackEval {
+                seq,
+                env: env.clone(),
+                jobs: pure_jobs,
+            });
+        }
+
+        if custom_jobs.is_empty() {
+            self.custom_bus.clear_feedback();
+        } else {
+            self.custom_bus.send_feedback(FeedbackEval {
+                seq,
+                env,
+                jobs: custom_jobs,
+            });
+        }
     }
 
     pub(super) fn send_visual_evaluation(&mut self) {
-        let snap = self.eval_snapshot();
+        // `visual_values` is only consumed by the on-screen faceplate canvas.
+        // While the window is closed to tray, skip visual work completely so
+        // custom visual shell scripts never run for an unseen window.
+        if self.window_id.is_none() {
+            self.pure_visual_lane.clear();
+            self.custom_bus.clear_visuals();
+            return;
+        }
+
+        let seq = self.next_eval_seq();
+        let env = self.eval_snapshot();
         let mut jobs: Vec<VisualJob> = Vec::new();
         let mut live_controls: HashSet<(String, String)> = HashSet::new();
 
@@ -377,17 +654,70 @@ impl App {
             }
         });
 
-        // Drop values for controls that no longer have a visual source (removed
-        // source, deleted hardware, or a layer without one) so a stale value
-        // does not linger on the faceplate.
         self.visual_values
             .retain(|key, _| live_controls.contains(key));
 
-        if jobs.is_empty() {
-            return;
+        let (custom_jobs, pure_jobs): (Vec<VisualJob>, Vec<VisualJob>) =
+            jobs.into_iter().partition(|j| j.source.has_custom());
+
+        if pure_jobs.is_empty() {
+            self.pure_visual_lane.clear();
+        } else {
+            self.pure_visual_lane.send(VisualEval {
+                seq,
+                env: env.clone(),
+                jobs: pure_jobs,
+            });
         }
-        self.feedback_bus
-            .send_visuals(VisualEval { env: snap, jobs });
+
+        if custom_jobs.is_empty() {
+            self.custom_bus.clear_visuals();
+        } else {
+            self.custom_bus.send_visuals(VisualEval {
+                seq,
+                env,
+                jobs: custom_jobs,
+            });
+        }
+    }
+
+    /// Periodic re-evaluation is needed ONLY while active jobs contain a
+    /// time-dependent `Blink` or a cache-refreshed `Custom` source.
+    pub(super) fn refresh_timer_interval(&self) -> Option<Duration> {
+        let mut has_blink = false;
+        let mut has_custom = false;
+        let window_open = self.window_id.is_some();
+
+        // Allocation-free scan: `subscription()` calls this on every message.
+        for dev_name in self.config.device_names() {
+            let Some(device) = self.config.devices.get(dev_name) else {
+                continue;
+            };
+            let Some(layer) = self.active_layer(device, dev_name) else {
+                continue;
+            };
+            for icon in &layer.icons {
+                let software = &icon.software;
+                for fe in &software.feedback_entries {
+                    has_blink |= fe.source.has_blink()
+                        || fe.line2_source.as_ref().is_some_and(Source::has_blink);
+                    has_custom |= fe.source.has_custom()
+                        || fe.line2_source.as_ref().is_some_and(Source::has_custom);
+                }
+                if window_open && let Some(vs) = &software.visual_source {
+                    has_blink |= vs.has_blink();
+                    has_custom |= vs.has_custom();
+                }
+            }
+        }
+
+        if has_blink {
+            Some(Duration::from_millis(50))
+        } else if has_custom {
+            Some(Duration::from_millis(100))
+        } else {
+            None
+        }
     }
 }
 
@@ -397,7 +727,6 @@ mod tests {
     use crate::config::{CmpOp, Comparison, OutputKind, Source};
     use crate::pipewire::{PwObject, PwObjectType};
     use std::collections::HashMap;
-    use std::time::{Duration, Instant};
 
     use super::eval::*;
 
@@ -1005,95 +1334,242 @@ mod tests {
     }
 
     fn feedback_eval(jobs: Vec<FeedbackJob>) -> FeedbackEval {
-        FeedbackEval { env: env(), jobs }
+        FeedbackEval {
+            seq: 0,
+            env: env(),
+            jobs,
+        }
     }
 
     fn visual_eval(jobs: Vec<VisualJob>) -> VisualEval {
-        VisualEval { env: env(), jobs }
+        VisualEval {
+            seq: 0,
+            env: env(),
+            jobs,
+        }
     }
 
     #[test]
-    fn test_feedback_bus_shutdown_wakes_receiver() {
-        let bus = FeedbackBus::new();
-        let waiting = Arc::clone(&bus);
-        let receiver = std::thread::spawn(move || waiting.recv().is_none());
+    fn accept_seq_rejects_out_of_order_results_per_key() {
+        let mut seen = HashMap::new();
+        assert!(accept_seq(&mut seen, "k", 10));
+        assert!(!accept_seq(&mut seen, "k", 9));
+        assert!(accept_seq(&mut seen, "k", 10));
+        assert!(accept_seq(&mut seen, "k", 11));
+    }
+
+    #[test]
+    fn duplicate_feedback_entries_for_same_output_dedup_last_wins() {
+        let mut cfg = crate::app::sample_config();
+        {
+            let sw = cfg.devices.get_mut("TestCtrl:Port").unwrap().layers[0].software_mut("h0");
+            sw.feedback_entries.push(crate::config::FeedbackEntry {
+                output: "out0".into(),
+                source: Source::Custom {
+                    cmd: "echo false".into(),
+                    interval_ms: None,
+                    shell: None,
+                },
+                line2_source: None,
+            });
+            sw.feedback_entries.push(crate::config::FeedbackEntry {
+                output: "out0".into(),
+                source: Source::Direct {
+                    value: "true".into(),
+                },
+                line2_source: None,
+            });
+        }
+        let (mut app, _ctx) = crate::app::make_test_app(cfg);
+        app.send_feedback();
+        assert_eq!(app.driven_feedback_outputs.len(), 1);
+        assert!(
+            app.pure_feedback_lane.has_pending(),
+            "last (pure) entry wins job slot"
+        );
+        assert!(
+            !app.custom_bus.has_pending_feedback(),
+            "first (custom) entry dropped by dedup"
+        );
+    }
+
+    #[test]
+    fn latest_lane_is_latest_wins_and_shutdown_wakes_receiver() {
+        let lane = LatestLane::new();
+        lane.send(1u32);
+        lane.send(2u32);
+        assert_eq!(
+            lane.recv(),
+            Some(2),
+            "newer submission replaces pending one"
+        );
+
+        let waiting_lane = Arc::clone(&lane);
+        let receiver = std::thread::spawn(move || waiting_lane.recv().is_none());
         std::thread::sleep(Duration::from_millis(10));
-        bus.shutdown();
+        lane.shutdown();
         assert!(receiver.join().expect("receiver should exit"));
     }
 
     #[test]
-    fn test_worker_processes_visuals_despite_feedback_flood() {
-        let bus = FeedbackBus::new();
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let worker_bus = Arc::clone(&bus);
-        std::thread::spawn(move || feedback_worker(worker_bus, out_tx));
+    fn custom_bus_drains_feedback_and_visual_slots_together_and_clears_visuals() {
+        let bus = CustomBus::new();
+        bus.send_feedback(feedback_eval(Vec::new()));
+        bus.send_visuals(visual_eval(Vec::new()));
+        bus.clear_visuals();
+        let req = bus.recv().expect("custom bus has feedback pending");
+        assert!(req.feedback.is_some());
+        assert!(req.visuals.is_none(), "cleared visual slot not delivered");
+        bus.shutdown();
+    }
 
-        // Keep feedback evals arriving while the worker is blocked in a slow
-        // custom command, mirroring the app's 50 ms PipeWire publish loop.
-        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let flood_bus = Arc::clone(&bus);
-        let running_flood = Arc::clone(&running);
-        let flood = std::thread::spawn(move || {
-            while running_flood.load(std::sync::atomic::Ordering::Relaxed) {
-                flood_bus.send_feedback(feedback_eval(vec![FeedbackJob {
-                    base: JobBase {
-                        device: "dev".into(),
-                        hardware_id: "hw".into(),
-                        layer_name: "layer".into(),
-                        bank_offset: 0,
-                        raw_midi_values: Arc::new(HashMap::new()),
-                    },
-                    output_label: "out".into(),
-                    output: HardwareOutput {
-                        label: "out".into(),
-                        kind: OutputKind::Led,
-                        channel: 0,
-                        number: 0,
-                    },
-                    source: Source::Custom {
-                        cmd: "sleep 0.2".into(),
-                    },
-                    line2_source: None,
-                }]));
-                std::thread::sleep(Duration::from_millis(10));
-            }
+    fn job_base() -> JobBase {
+        JobBase {
+            device: "dev".into(),
+            hardware_id: "hw".into(),
+            layer_name: "layer".into(),
+            bank_offset: 0,
+            raw_midi_values: Arc::new(HashMap::new()),
+        }
+    }
+
+    fn fb_job(source: Source) -> FeedbackJob {
+        FeedbackJob {
+            base: job_base(),
+            output_label: "out".into(),
+            output: HardwareOutput {
+                label: "out".into(),
+                kind: OutputKind::Led,
+                channel: 0,
+                number: 0,
+            },
+            source,
+            line2_source: None,
+        }
+    }
+
+    /// Pure feedback lanes keep producing results immediately even while a
+    /// custom shell job blocks the custom lane on a slow command.
+    #[test]
+    // #feature FB-RING
+    fn pure_feedback_lane_not_blocked_by_slow_custom_shell() {
+        let custom_bus = CustomBus::new();
+        let (custom_tx, custom_rx) = std::sync::mpsc::channel();
+        let cb = Arc::clone(&custom_bus);
+        let _custom_handle = std::thread::spawn(move || custom_worker(cb, custom_tx));
+
+        let custom_job = fb_job(Source::Custom {
+            cmd: "sleep 0.6; echo false".into(),
+            interval_ms: Some(1000),
+            shell: None,
         });
+        custom_bus.send_feedback(feedback_eval(vec![custom_job]));
 
-        bus.send_visuals(visual_eval(vec![VisualJob {
-            base: JobBase {
-                device: "dev".into(),
-                hardware_id: "hw".into(),
-                layer_name: "layer".into(),
-                bank_offset: 0,
-                raw_midi_values: Arc::new(HashMap::new()),
-            },
-            source: Source::Direct {
-                value: "true".into(),
-            },
-        }]));
+        std::thread::sleep(Duration::from_millis(50));
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_visuals = false;
-        while Instant::now() < deadline {
-            match out_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(FeedbackOutput::Visuals(results)) => {
-                    assert_eq!(results.len(), 1);
-                    assert_eq!(results[0].value, 1.0);
-                    saw_visuals = true;
-                    break;
-                }
-                Ok(FeedbackOutput::Feedback(_)) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        let pure_lane = LatestLane::new();
+        let (pure_tx, pure_rx) = std::sync::mpsc::channel();
+        let pl = Arc::clone(&pure_lane);
+        let _pure_handle = std::thread::spawn(move || pure_feedback_worker(pl, pure_tx));
+        pure_lane.send(feedback_eval(vec![fb_job(Source::Direct {
+            value: "true".into(),
+        })]));
+
+        let got = pure_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("pure lane must respond immediately");
+        match got {
+            FeedbackOutput::Feedback(results) => {
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].result, FeedbackResult::Led(true));
             }
+            other => panic!("expected feedback batch, got {other:?}"),
         }
 
-        running.store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = flood.join();
-        assert!(
-            saw_visuals,
-            "visuals eval was starved by the feedback flood"
-        );
+        custom_bus.shutdown();
+        pure_lane.shutdown();
+        let _ = custom_rx.try_recv();
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn out(channel: u8, number: u8) -> HardwareOutput {
+        HardwareOutput {
+            label: "o0".into(),
+            kind: OutputKind::Led,
+            channel,
+            number,
+        }
+    }
+
+    #[test]
+    // #feature FB-RING
+    fn cache_distinguishes_value_from_physical_output_destination() {
+        let key = ControlRef::new("dev", "h0", "o0");
+        let mut cache = HashMap::new();
+        let res = FeedbackResult::Led(true);
+        assert!(should_write_feedback(&cache, &key, &out(0, 84), &res));
+        cache.insert(key.clone(), (out(0, 84), res.clone()));
+        assert!(!should_write_feedback(&cache, &key, &out(0, 84), &res));
+        // Changing note number (or channel) with the same value must NOT be suppressed.
+        assert!(should_write_feedback(&cache, &key, &out(0, 85), &res));
+        assert!(should_write_feedback(&cache, &key, &out(1, 84), &res));
+    }
+
+    #[test]
+    // #feature FB-RING
+    fn stale_clears_finds_removed_and_retargeted_outputs() {
+        let key = ControlRef::new("dev", "h0", "o0");
+        let gone_key = ControlRef::new("dev", "h0", "gone");
+        let mut prev = HashMap::new();
+        prev.insert(key.clone(), out(0, 84));
+        prev.insert(gone_key.clone(), out(0, 90));
+
+        let mut desired = HashMap::new();
+        desired.insert(key.clone(), out(0, 85)); // retargeted from note 84 -> 85
+
+        let clears = stale_feedback_clears(&prev, &desired);
+        assert_eq!(clears.len(), 2);
+        let cleared_notes: Vec<u8> = clears.iter().map(|(_, o)| o.number).collect();
+        assert!(cleared_notes.contains(&84));
+        assert!(cleared_notes.contains(&90));
+
+        // Unchanged destination is not cleared.
+        let mut desired_same = HashMap::new();
+        desired_same.insert(key.clone(), out(0, 84));
+        assert!(stale_feedback_clears(&prev_same(&key), &desired_same).is_empty());
+    }
+
+    #[test]
+    // #feature FB-RING
+    fn in_flight_results_for_removed_or_retargeted_outputs_are_ignored() {
+        let key = ControlRef::new("dev", "h0", "o0");
+        // Simulate removal: desired driven set no longer contains key.
+        let driven_after_removal = HashMap::new();
+        assert!(!is_current_feedback_result(
+            &driven_after_removal,
+            &key,
+            &out(0, 84)
+        ));
+
+        // Simulate destination change 84 -> 85: late result for old note 84 rejected.
+        let driven_after_retarget = HashMap::from([(key.clone(), out(0, 85))]);
+        assert!(!is_current_feedback_result(
+            &driven_after_retarget,
+            &key,
+            &out(0, 84)
+        ));
+        assert!(is_current_feedback_result(
+            &driven_after_retarget,
+            &key,
+            &out(0, 85)
+        ));
+    }
+
+    fn prev_same(key: &ControlRef) -> HashMap<ControlRef, HardwareOutput> {
+        HashMap::from([(key.clone(), out(0, 84))])
     }
 }

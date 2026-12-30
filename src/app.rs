@@ -53,12 +53,25 @@ fn user_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string())
 }
 
+/// Resolve an optional per-source/per-action shell override to a concrete
+/// binary path/name. Empty or whitespace-only strings fall back to `user_shell`.
+pub(crate) fn resolve_shell(shell: Option<&str>) -> String {
+    shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(user_shell)
+}
+
 pub struct App {
     pub config: Config,
     pub midi_manager: MidiManager,
-    pub midi_rx: mpsc::Receiver<MidiEvent>,
-    pub pw_rx: mpsc::Receiver<PwEvent>,
-    pub tray_rx: mpsc::Receiver<TrayMessage>,
+    pub tray_available: bool,
+    /// True when an existing config file failed to load; blocks overwrites.
+    pub config_load_failed: bool,
+    /// Optional override for where `save_config` persists (used by tests to
+    /// never touch the user's real config file).
+    config_save_path: Option<std::path::PathBuf>,
     pub output_handles: HashMap<String, MidiOutputHandle>,
     pub system_theme: Theme,
     /// The main window id, captured on open so the tray can show/hide it.
@@ -103,23 +116,37 @@ pub struct App {
     last_edit: Instant,
     /// Timestamp of the last save, used to bound how long continuous edits go unsaved.
     last_periodic_save: Instant,
-    last_hotplug_check: Instant,
+    /// Next instant at which a failed save may be retried.
+    save_retry_after: Option<Instant>,
+    /// Deadline until which a second Quit confirms discarding unsaved changes.
+    quit_confirm_deadline: Option<Instant>,
     /// Set once the MIDI event channel is observed disconnected, to avoid logging on every tick.
     midi_rx_disconnected: bool,
     /// Same, for the PipeWire event channel.
     pw_rx_disconnected: bool,
-    /// Last feedback value sent per control, used to skip redundant writes.
-    last_feedback_result: HashMap<ControlRef, FeedbackResult>,
+    /// Last feedback output and value successfully written per control, used
+    /// to skip redundant writes without suppressing destination changes.
+    last_feedback_sent: HashMap<ControlRef, (HardwareOutput, FeedbackResult)>,
+    /// Outputs driven by the most recently submitted feedback job set.
+    driven_feedback_outputs: HashMap<ControlRef, HardwareOutput>,
+    eval_seq: u64,
+    last_feedback_seq: HashMap<ControlRef, u64>,
+    last_visual_seq: HashMap<(String, String), u64>,
     /// Timestamp of last volume set per target ID.
     last_volume_set: HashMap<String, Instant>,
     /// Last volume value set per target ID, used as the basis for
     /// subsequent relative encoder changes during the fight window.
     last_set_volume: HashMap<String, f64>,
-    /// Feedback/visual evaluation worker: latest-snapshot-wins bus, results
-    /// come back via `feedback_rx` on each tick.
-    feedback_bus: Arc<FeedbackBus>,
-    feedback_rx: mpsc::Receiver<FeedbackOutput>,
-    feedback_thread: Option<std::thread::JoinHandle<()>>,
+    /// Last mute target state set within the fight window.
+    last_mute_set: HashMap<String, (bool, Instant)>,
+    /// Last route connect state set within the fight window per (stream, sink).
+    last_route_set: HashMap<(String, String), (bool, Instant)>,
+    /// Independent latest-snapshot-wins evaluation lanes so pure feedback
+    /// and pure visuals never block behind custom shell commands.
+    pure_feedback_lane: Arc<LatestLane<FeedbackEval>>,
+    pure_visual_lane: Arc<LatestLane<VisualEval>>,
+    custom_bus: Arc<CustomBus>,
+    worker_threads: Vec<std::thread::JoinHandle<()>>,
     /// Sender for native PipeWire commands (volume/mute/routing).
     pw_cmd_tx: mpsc::Sender<PwCommand>,
     pw_thread: Option<std::thread::JoinHandle<()>>,
@@ -130,8 +157,10 @@ pub struct App {
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.pw_cmd_tx.send(PwCommand::Shutdown);
-        self.feedback_bus.shutdown();
-        if let Some(thread) = self.feedback_thread.take() {
+        self.custom_bus.shutdown();
+        self.pure_feedback_lane.shutdown();
+        self.pure_visual_lane.shutdown();
+        for thread in self.worker_threads.drain(..) {
             let _ = thread.join();
         }
         if let Some(thread) = self.pw_thread.take() {
@@ -222,12 +251,27 @@ impl App {
         let (pw_cmd_tx, pw_cmd_rx) = mpsc::channel();
         let pw_thread = Some(crate::pipewire::spawn(pw_event_tx, pw_cmd_rx));
 
-        let feedback_bus = FeedbackBus::new();
+        let pure_feedback_lane = LatestLane::new();
+        let pure_visual_lane = LatestLane::new();
+        let custom_bus = CustomBus::new();
         let (feedback_result_tx, feedback_rx) = mpsc::channel();
-        let feedback_bus_worker = Arc::clone(&feedback_bus);
-        let feedback_thread = Some(std::thread::spawn(move || {
-            feedback_worker(feedback_bus_worker, feedback_result_tx)
-        }));
+
+        let worker_threads = vec![
+            {
+                let lane = Arc::clone(&pure_feedback_lane);
+                let tx = feedback_result_tx.clone();
+                std::thread::spawn(move || pure_feedback_worker(lane, tx))
+            },
+            {
+                let lane = Arc::clone(&pure_visual_lane);
+                let tx = feedback_result_tx.clone();
+                std::thread::spawn(move || pure_visual_worker(lane, tx))
+            },
+            {
+                let bus = Arc::clone(&custom_bus);
+                std::thread::spawn(move || custom_worker(bus, feedback_result_tx))
+            },
+        ];
 
         let mut active_layers = HashMap::new();
         let mut output_handles = HashMap::new();
@@ -273,27 +317,35 @@ impl App {
                 connected_devices: HashSet::new(),
                 pw_objects: Arc::new(Vec::new()),
                 pw_connected: false,
-                status_message: "Starting...".into(),
+                status_message: initial_status,
                 midi_monitor: Vec::new(),
                 visual_values: HashMap::new(),
                 last_input_value: HashMap::new(),
                 dirty: false,
                 last_edit: Instant::now(),
                 last_periodic_save: Instant::now(),
-                last_hotplug_check: Instant::now(),
+                save_retry_after: None,
+                quit_confirm_deadline: None,
                 midi_rx_disconnected: false,
                 pw_rx_disconnected: false,
-                last_feedback_result: HashMap::new(),
+                last_feedback_sent: HashMap::new(),
+                driven_feedback_outputs: HashMap::new(),
+                eval_seq: 0,
+                last_feedback_seq: HashMap::new(),
+                last_visual_seq: HashMap::new(),
                 last_volume_set: HashMap::new(),
                 last_set_volume: HashMap::new(),
-                feedback_bus,
-                feedback_rx,
-                feedback_thread,
+                last_mute_set: HashMap::new(),
+                last_route_set: HashMap::new(),
+                pure_feedback_lane,
+                pure_visual_lane,
+                custom_bus,
+                worker_threads,
                 pw_cmd_tx,
                 pw_thread,
                 pw_edges: Arc::new(Vec::new()),
             },
-            Task::none(),
+            open_task.map(AppMessage::WindowOpened),
         )
     }
 
@@ -513,9 +565,177 @@ fn valid_layer_rename(layers: &[LayerDef], old: &str, new: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(in crate::app) struct TestAppContext {
+    _tempdir: tempfile::TempDir,
+    _midi_tx: mpsc::Sender<MidiEvent>,
+    _pw_event_tx: mpsc::Sender<PwEvent>,
+    _tray_tx: mpsc::Sender<TrayMessage>,
+    pw_cmd_rx: mpsc::Receiver<PwCommand>,
+}
+
+/// Build an `App` with all real background threads/hardware disconnected,
+/// backed only by in-memory channels so behavior tests never touch ALSA,
+/// PipeWire, D-Bus, or the user's real config file.
+#[cfg(test)]
+pub(in crate::app) fn sample_config() -> Config {
+    use crate::config::{HardwareInput, IconType, InputKind, LayerIcon, OutputKind, SoftwareDef};
+
+    let port = "TestCtrl:Port".to_string();
+    let make_layer = |name: &str, bank: u8| LayerDef {
+        name: name.to_string(),
+        bank_offset: bank,
+        icons: vec![LayerIcon {
+            hardware: "h0".into(),
+            software: SoftwareDef {
+                label: format!("L-{name}"),
+                signal_entries: Vec::new(),
+                feedback_entries: Vec::new(),
+                visual_source: None,
+            },
+        }],
+    };
+
+    let mut devices = HashMap::new();
+    devices.insert(
+        port.clone(),
+        DeviceConfig {
+            port_name: port.clone(),
+            grid_columns: 4,
+            grid_rows: 4,
+            hardware: vec![HardwareDef {
+                id: "h0".into(),
+                hw_type: IconType::Knob,
+                col: 0,
+                row: 0,
+                col_span: 1,
+                row_span: 1,
+                inputs: vec![
+                    HardwareInput {
+                        label: "in0".into(),
+                        kind: InputKind::Cc,
+                        channel: 0,
+                        number: 7,
+                    },
+                    HardwareInput {
+                        label: "in1".into(),
+                        kind: InputKind::Cc,
+                        channel: 0,
+                        number: 8,
+                    },
+                ],
+                outputs: vec![
+                    HardwareOutput {
+                        label: "out0".into(),
+                        kind: OutputKind::Led,
+                        channel: 0,
+                        number: 84,
+                    },
+                    HardwareOutput {
+                        label: "ring0".into(),
+                        kind: OutputKind::LedRingCc,
+                        channel: 0,
+                        number: 48,
+                    },
+                ],
+            }],
+            layers: vec![make_layer("A", 8), make_layer("B", 32)],
+        },
+    );
+
+    Config {
+        devices,
+        device_order: vec![port],
+    }
+}
+
+#[cfg(test)]
+pub(in crate::app) fn make_test_app(config: Config) -> (App, TestAppContext) {
+    let (midi_tx, _midi_rx) = mpsc::channel();
+    let (pw_event_tx, _pw_rx) = mpsc::channel();
+    let (tray_tx, _tray_rx) = mpsc::channel();
+    let (pw_cmd_tx, pw_cmd_rx) = mpsc::channel();
+
+    let pure_feedback_lane = LatestLane::new();
+    let pure_visual_lane = LatestLane::new();
+    let custom_bus = CustomBus::new();
+
+    let mut active_layers = HashMap::new();
+    for name in config.device_names() {
+        if let Some(device) = config.devices.get(name)
+            && let Some(first) = device.layers.first()
+        {
+            active_layers.insert(name.clone(), first.name.clone());
+        }
+    }
+
+    let tempdir = tempfile::tempdir().expect("create test config tempdir");
+    let config_save_path = tempdir.path().join("config.toml");
+
+    let app = App {
+        config,
+        midi_manager: MidiManager::dead(),
+        tray_available: true,
+        config_load_failed: false,
+        config_save_path: Some(config_save_path),
+        output_handles: HashMap::new(),
+        system_theme: Theme::Dark,
+        window_id: None,
+        selected_device_name: None,
+        selected_layer: None,
+        active_layers,
+        show_add_dialog: false,
+        add_dialog_state: ui::add_dialog::AddDeviceDialog::default(),
+        new_layer_name: String::new(),
+        editing_icon_idx: None,
+        learn_target: None,
+        connected_devices: HashSet::new(),
+        pw_objects: Arc::new(Vec::new()),
+        pw_connected: false,
+        status_message: String::new(),
+        midi_monitor: Vec::new(),
+        visual_values: HashMap::new(),
+        last_input_value: HashMap::new(),
+        dirty: false,
+        last_edit: Instant::now(),
+        last_periodic_save: Instant::now(),
+        save_retry_after: None,
+        quit_confirm_deadline: None,
+        midi_rx_disconnected: false,
+        pw_rx_disconnected: false,
+        last_feedback_sent: HashMap::new(),
+        driven_feedback_outputs: HashMap::new(),
+        eval_seq: 0,
+        last_feedback_seq: HashMap::new(),
+        last_visual_seq: HashMap::new(),
+        last_volume_set: HashMap::new(),
+        last_set_volume: HashMap::new(),
+        last_mute_set: HashMap::new(),
+        last_route_set: HashMap::new(),
+        pure_feedback_lane,
+        pure_visual_lane,
+        custom_bus,
+        worker_threads: Vec::new(),
+        pw_cmd_tx,
+        pw_thread: None,
+        pw_edges: Arc::new(Vec::new()),
+    };
+
+    (
+        app,
+        TestAppContext {
+            _tempdir: tempdir,
+            _midi_tx: midi_tx,
+            _pw_event_tx: pw_event_tx,
+            _tray_tx: tray_tx,
+            pw_cmd_rx,
+        },
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{InputKind, OutputKind};
+    use crate::config::{InputKind, OutputKind, Source};
 
     /// #feature ACT-ENC — encoder_delta SignMagnitude
     #[test]
@@ -697,6 +917,15 @@ mod tests {
     }
 
     #[test]
+    fn resolve_shell_handles_override_and_blank_fallback() {
+        assert_eq!(resolve_shell(Some("  /bin/sh  ")), "/bin/sh");
+        assert_eq!(resolve_shell(Some("bash")), "bash");
+        assert_eq!(resolve_shell(None), user_shell());
+        assert_eq!(resolve_shell(Some("   ")), user_shell());
+        assert_eq!(resolve_shell(Some("")), user_shell());
+    }
+
+    #[test]
     fn test_valid_layer_rename() {
         let layers = vec![
             LayerDef {
@@ -715,5 +944,165 @@ mod tests {
         assert!(!valid_layer_rename(&layers, "A", "B"));
         assert!(!valid_layer_rename(&layers, "A", ""));
         assert!(!valid_layer_rename(&layers, "A", "  "));
+    }
+
+    /// #feature UI-MINIMIZE
+    #[test]
+    fn close_to_tray_removes_window_id_and_reopen_recreates_window() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        let id = iced::window::Id::unique();
+        app.window_id = Some(id);
+        app.tray_available = true;
+
+        let _ = app.update(AppMessage::CloseRequested(id));
+        assert!(
+            app.window_id.is_none(),
+            "close to tray clears native window id"
+        );
+
+        let _ = app.handle_tray_message(TrayMessage::ShowWindow);
+        let reopened = app.window_id.expect("tray ShowWindow reopens a window");
+        assert!(reopened != id, "reopen creates a fresh window id");
+
+        // A second ShowWindow while open focuses existing window rather than opening another.
+        let _ = app.handle_tray_message(TrayMessage::ShowWindow);
+        assert_eq!(app.window_id, Some(reopened));
+    }
+
+    #[test]
+    // #feature FACE-VIS, #feature FB-RING
+    fn hidden_window_skips_visual_evaluation_while_feedback_still_runs() {
+        let mut cfg = sample_config();
+        {
+            let sw = cfg.devices.get_mut("TestCtrl:Port").unwrap().layers[0].software_mut("h0");
+            sw.feedback_entries.push(crate::config::FeedbackEntry {
+                output: "out0".into(),
+                source: Source::Direct {
+                    value: "true".into(),
+                },
+                line2_source: None,
+            });
+            sw.visual_source = Some(Source::Custom {
+                cmd: "echo false".into(),
+                interval_ms: None,
+                shell: None,
+            });
+        }
+        let (mut app, _ctx) = make_test_app(cfg);
+        assert!(app.window_id.is_none());
+
+        app.send_feedback();
+        assert!(
+            app.pure_feedback_lane.has_pending(),
+            "pure feedback jobs still queued while hidden"
+        );
+        assert!(!app.custom_bus.has_pending_feedback());
+        app.send_visual_evaluation();
+        assert!(
+            !app.custom_bus.has_pending_visuals(),
+            "custom visual NOT evaluated while hidden"
+        );
+        assert!(
+            !app.pure_visual_lane.has_pending(),
+            "pure visual NOT evaluated while hidden"
+        );
+
+        // Opening the window (tray ShowWindow) immediately schedules visual evaluation.
+        let _ = app.handle_tray_message(TrayMessage::ShowWindow);
+        assert!(app.window_id.is_some());
+        assert!(
+            app.custom_bus.has_pending_visuals(),
+            "custom visual queued once window opens"
+        );
+    }
+
+    #[test]
+    fn refresh_timer_only_runs_when_active_sources_need_it() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        assert_eq!(
+            app.refresh_timer_interval(),
+            None,
+            "idle pure app needs no refresh timer"
+        );
+
+        // Purely visual Custom source does not force timer while hidden in tray.
+        app.config.devices.get_mut("TestCtrl:Port").unwrap().layers[0]
+            .software_mut("h0")
+            .visual_source = Some(Source::Custom {
+            cmd: "echo 1".into(),
+            interval_ms: None,
+            shell: None,
+        });
+        assert_eq!(app.refresh_timer_interval(), None);
+        app.window_id = Some(iced::window::Id::unique());
+        assert_eq!(
+            app.refresh_timer_interval(),
+            Some(Duration::from_millis(100))
+        );
+
+        // Blink anywhere in active feedback overrides with faster interval.
+        app.window_id = None;
+        app.config.devices.get_mut("TestCtrl:Port").unwrap().layers[0]
+            .software_mut("h0")
+            .feedback_entries
+            .push(crate::config::FeedbackEntry {
+                output: "out0".into(),
+                source: Source::Blink {
+                    a: Box::new(Source::Direct {
+                        value: "true".into(),
+                    }),
+                    b: Box::new(Source::Direct {
+                        value: "false".into(),
+                    }),
+                    interval_ms: 500,
+                },
+                line2_source: None,
+            });
+        assert_eq!(
+            app.refresh_timer_interval(),
+            Some(Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn stale_window_events_do_not_clobber_current_window_state() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        let old_id = iced::window::Id::unique();
+        app.window_id = None; // closed to tray before open task resolves
+        let _ = app.update(AppMessage::WindowOpened(old_id));
+        assert!(
+            app.window_id.is_none(),
+            "late WindowOpened after close must not resurrect window_id"
+        );
+
+        let new_id = iced::window::Id::unique();
+        app.window_id = Some(new_id); // reopened
+        let _ = app.update(AppMessage::CloseRequested(old_id));
+        assert_eq!(
+            app.window_id,
+            Some(new_id),
+            "stale CloseRequested must not close newer window"
+        );
+        let _ = app.update(AppMessage::WindowClosed(old_id));
+        assert_eq!(
+            app.window_id,
+            Some(new_id),
+            "stale WindowClosed must not clear newer window"
+        );
+    }
+
+    #[test]
+    // #feature UI-MINIMIZE
+    fn close_without_tray_quits_instead_of_hiding_unreachable_window() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        let id = iced::window::Id::unique();
+        app.window_id = Some(id);
+        app.tray_available = false;
+        let _ = app.update(AppMessage::CloseRequested(id));
+        assert_eq!(
+            app.window_id,
+            Some(id),
+            "close without tray exits app instead of hiding"
+        );
     }
 }

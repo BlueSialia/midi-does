@@ -4,7 +4,10 @@ use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Element, Length};
 
 use crate::app::App;
-use crate::config::{CmpOp, Comparison, MIN_BLINK_INTERVAL_MS, Source, SourceBranch};
+use crate::config::{
+    CmpOp, Comparison, DEFAULT_CUSTOM_INTERVAL_MS, MIN_BLINK_INTERVAL_MS, MIN_CUSTOM_INTERVAL_MS,
+    Source, SourceBranch,
+};
 use crate::pipewire::PwObjectType;
 
 use super::Message;
@@ -32,7 +35,11 @@ static SOURCE_SAMPLES: LazyLock<[Source; 11]> = LazyLock::new(|| {
             layer: String::new(),
         },
         Source::Bank,
-        Source::Custom { cmd: String::new() },
+        Source::Custom {
+            cmd: String::new(),
+            interval_ms: None,
+            shell: None,
+        },
         Source::If {
             condition: Comparison {
                 left: Box::new(Source::Direct {
@@ -180,13 +187,81 @@ fn source_leaf_params<'a>(
             layer_active_params_widget(layer, move |l| upd(Source::LayerActive { layer: l }))
         }
         Source::Bank => text("Bank").size(11.0).into(),
-        Source::Custom { cmd } => {
-            let upd = upd.clone();
-            text_input("cmd", cmd)
-                .on_input(move |c| upd(Source::Custom { cmd: c }))
-                .width(Length::Fixed(120.0))
+        Source::Custom {
+            cmd,
+            interval_ms,
+            shell,
+        } => {
+            let cur_cmd = cmd.clone();
+            let cur_interval = *interval_ms;
+            let cur_shell = shell.clone();
+
+            let cmd_input = text_input("cmd", cmd)
+                .on_input({
+                    let upd = upd.clone();
+                    let cur_shell = cur_shell.clone();
+                    move |c| {
+                        upd(Source::Custom {
+                            cmd: c,
+                            interval_ms: cur_interval,
+                            shell: cur_shell.clone(),
+                        })
+                    }
+                })
+                .width(Length::Fixed(220.0))
+                .size(11.0);
+
+            // Show effective interval (default 400 ms) and clamp edits to a
+            // sane minimum (100 ms) so a script can never be set to run at 1 ms.
+            let interval_input = {
+                let upd = upd.clone();
+                text_input(
+                    "interval_ms",
+                    &cur_interval
+                        .unwrap_or(DEFAULT_CUSTOM_INTERVAL_MS)
+                        .to_string(),
+                )
+                .on_input(move |s| match s.parse::<u64>() {
+                    Ok(v) => upd(Source::Custom {
+                        cmd: cur_cmd.clone(),
+                        interval_ms: Some(v.max(MIN_CUSTOM_INTERVAL_MS)),
+                        shell: cur_shell.clone(),
+                    }),
+                    Err(_) => Message::Nop,
+                })
+                .width(Length::Fixed(60.0))
                 .size(11.0)
-                .into()
+            };
+
+            let shell_input = {
+                let upd = upd;
+                let cur_cmd = cmd.to_string();
+                text_input("shell (default $SHELL)", shell.as_deref().unwrap_or(""))
+                    .on_input(move |s| {
+                        let sh = if s.trim().is_empty() { None } else { Some(s) };
+                        upd(Source::Custom {
+                            cmd: cur_cmd.clone(),
+                            interval_ms: cur_interval,
+                            shell: sh,
+                        })
+                    })
+                    .width(Length::Fixed(150.0))
+                    .size(11.0)
+            };
+
+            column![
+                cmd_input,
+                row![
+                    text("interval_ms:").size(10.0),
+                    interval_input,
+                    text("shell:").size(10.0),
+                    shell_input,
+                ]
+                .spacing(4.0)
+                .align_y(iced::alignment::Vertical::Center)
+            ]
+            .spacing(2.0)
+            .into()
         }
         Source::HardwareInput { input_label } => {
             let upd = upd.clone();

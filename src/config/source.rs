@@ -50,6 +50,14 @@ pub enum Source {
     Bank,
     Custom {
         cmd: String,
+        /// Optional minimum refresh interval (cache TTL) in milliseconds for
+        /// this custom command's output. Defaults to `DEFAULT_CUSTOM_INTERVAL_MS`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+        /// Optional shell binary/path used to run this command (`-c`).
+        /// `None` uses the user's default shell (`$SHELL`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<String>,
     },
     If {
         condition: Comparison,
@@ -239,5 +247,89 @@ impl std::fmt::Display for CmpOp {
             CmpOp::Gte => write!(f, ">="),
             CmpOp::Eq => write!(f, "="),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // #feature CFG-DEV
+    fn visit_mut_reaches_all_nested_sources_including_conditions() {
+        let hw = |label: &str| Source::HardwareInput {
+            input_label: label.to_string(),
+        };
+        let mut root = Source::If {
+            condition: Comparison {
+                left: Box::new(hw("a")),
+                op: CmpOp::Gt,
+                right: Box::new(Source::RingRange {
+                    source: Box::new(hw("b")),
+                    min: 0,
+                    max: 127,
+                }),
+            },
+            then_source: Box::new(Source::Blink {
+                a: Box::new(hw("c")),
+                b: Box::new(hw("d")),
+                interval_ms: 500,
+            }),
+            else_source: Box::new(hw("a")),
+        };
+
+        root.visit_mut(&mut |node| {
+            if let Source::HardwareInput { input_label } = node
+                && input_label == "a"
+            {
+                *input_label = "renamed".into();
+            }
+        });
+
+        let mut seen = Vec::new();
+        root.visit_mut(&mut |node| {
+            if let Source::HardwareInput { input_label } = node {
+                seen.push(input_label.clone());
+            }
+        });
+        seen.sort();
+        assert_eq!(seen, vec!["b", "c", "d", "renamed", "renamed"]);
+    }
+
+    #[test]
+    fn has_custom_and_has_blink_detect_nested_nodes() {
+        let pure = Source::If {
+            condition: Comparison {
+                left: Box::new(Source::Muted { target: "s".into() }),
+                op: CmpOp::Eq,
+                right: Box::new(Source::Direct {
+                    value: "true".into(),
+                }),
+            },
+            then_source: Box::new(Source::Blink {
+                a: Box::new(Source::Direct {
+                    value: "true".into(),
+                }),
+                b: Box::new(Source::Direct {
+                    value: "false".into(),
+                }),
+                interval_ms: 500,
+            }),
+            else_source: Box::new(Source::Direct { value: "1".into() }),
+        };
+        assert!(!pure.has_custom());
+        assert!(pure.has_blink());
+
+        let with_custom = Source::RingRange {
+            source: Box::new(Source::Custom {
+                cmd: "echo 1".into(),
+                interval_ms: None,
+                shell: None,
+            }),
+            min: 0,
+            max: 127,
+        };
+        assert!(with_custom.has_custom());
+        assert!(!with_custom.has_blink());
     }
 }

@@ -111,6 +111,10 @@ pub struct HardwareOutput {
 /// Smallest allowed blink interval. `Source::Blink` evaluation and the UI both
 /// clamp to this so the blink phase can never divide by zero.
 pub(crate) const MIN_BLINK_INTERVAL_MS: u64 = 100;
+/// Smallest allowed refresh interval for a `Source::Custom` command.
+pub(crate) const MIN_CUSTOM_INTERVAL_MS: u64 = 100;
+/// Default cache TTL (refresh interval) for a `Source::Custom` command.
+pub(crate) const DEFAULT_CUSTOM_INTERVAL_MS: u64 = 400;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -606,6 +610,13 @@ mod tests {
             Source::Bank,
             Source::Custom {
                 cmd: "test -f /tmp/flag".into(),
+                interval_ms: None,
+                shell: None,
+            },
+            Source::Custom {
+                cmd: "echo 1".into(),
+                interval_ms: Some(1500),
+                shell: Some("/bin/sh".into()),
             },
             Source::HardwareInput {
                 input_label: "default".into(),

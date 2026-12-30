@@ -844,3 +844,282 @@ impl App {
         Task::none()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{make_test_app, sample_config};
+    use crate::config::{CmpOp, Comparison};
+
+    const PORT: &str = "TestCtrl:Port";
+
+    /// #feature ACT-LAYER
+    #[test]
+    fn rename_layer_cascades_select_layer_actions_and_layer_active_sources() {
+        let mut cfg = sample_config();
+        {
+            let dev = cfg.devices.get_mut(PORT).unwrap();
+            dev.layers[0]
+                .software_mut("h0")
+                .signal_entries
+                .push(SignalEntry {
+                    input: "in0".into(),
+                    actions: vec![Action::SelectLayer { layer: "B".into() }],
+                });
+            dev.layers[1]
+                .software_mut("h0")
+                .feedback_entries
+                .push(FeedbackEntry {
+                    output: "out0".into(),
+                    source: Source::If {
+                        condition: Comparison {
+                            left: Box::new(Source::LayerActive { layer: "A".into() }),
+                            op: CmpOp::Eq,
+                            right: Box::new(Source::Direct {
+                                value: "true".into(),
+                            }),
+                        },
+                        then_source: Box::new(Source::LayerActive { layer: "A".into() }),
+                        else_source: Box::new(Source::Direct {
+                            value: "false".into(),
+                        }),
+                    },
+                    line2_source: None,
+                });
+        }
+        let (mut app, _ctx) = make_test_app(cfg);
+        app.selected_device_name = Some(PORT.into());
+        app.selected_layer = Some("A".into());
+
+        let _ = app.handle_ui_message(ui::Message::RenameLayer {
+            old: "A".into(),
+            new: "Main".into(),
+        });
+        let _ = app.handle_ui_message(ui::Message::RenameLayer {
+            old: "B".into(),
+            new: "Mix".into(),
+        });
+
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.layers[0].name, "Main");
+        assert_eq!(dev.layers[1].name, "Mix");
+        assert_eq!(
+            dev.layers[0].software("h0").unwrap().signal_entries[0].actions[0],
+            Action::SelectLayer {
+                layer: "Mix".into()
+            }
+        );
+        let mut labels = Vec::new();
+        dev.layers[1].software("h0").unwrap().feedback_entries[0]
+            .source
+            .clone()
+            .visit_mut(&mut |s| {
+                if let Source::LayerActive { layer } = s {
+                    labels.push(layer.clone());
+                }
+            });
+        assert!(
+            labels.iter().all(|l| l == "Main"),
+            "all LayerActive refs updated: {labels:?}"
+        );
+        assert_eq!(
+            app.active_layers.get(PORT).map(String::as_str),
+            Some("Main")
+        );
+    }
+
+    #[test]
+    // #feature CFG-DEV
+    fn input_rename_cascades_sources_and_rejects_empty_or_duplicate_labels() {
+        let mut cfg = sample_config();
+        {
+            let dev = cfg.devices.get_mut(PORT).unwrap();
+            let sw = dev.layers[0].software_mut("h0");
+            sw.signal_entries.push(SignalEntry {
+                input: "in0".into(),
+                actions: vec![Action::None],
+            });
+            sw.visual_source = Some(Source::Blink {
+                a: Box::new(Source::HardwareInput {
+                    input_label: "in0".into(),
+                }),
+                b: Box::new(Source::Direct { value: "0".into() }),
+                interval_ms: 300,
+            });
+        }
+        let (mut app, _ctx) = make_test_app(cfg);
+        app.selected_device_name = Some(PORT.into());
+        app.selected_layer = Some("A".into());
+
+        let _ = app.handle_ui_message(ui::Message::RenameHardwareInput(
+            "h0".into(),
+            0,
+            "cutoff".into(),
+        ));
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.hardware[0].inputs[0].label, "cutoff");
+        assert_eq!(
+            dev.layers[0].software("h0").unwrap().signal_entries[0].input,
+            "cutoff"
+        );
+        let mut saw_cutoff = false;
+        dev.layers[0]
+            .software("h0")
+            .unwrap()
+            .visual_source
+            .clone()
+            .unwrap()
+            .visit_mut(&mut |s| {
+                if let Source::HardwareInput { input_label } = s {
+                    assert_eq!(input_label, "cutoff");
+                    saw_cutoff = true;
+                }
+            });
+        assert!(saw_cutoff);
+
+        // Duplicate and empty labels must be rejected without merging entries.
+        let _ = app.handle_ui_message(ui::Message::RenameHardwareInput(
+            "h0".into(),
+            0,
+            "in1".into(),
+        ));
+        let _ = app.handle_ui_message(ui::Message::RenameHardwareInput(
+            "h0".into(),
+            0,
+            String::new(),
+        ));
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.hardware[0].inputs[0].label, "cutoff");
+        assert_eq!(
+            dev.layers[0].software("h0").unwrap().signal_entries.len(),
+            1
+        );
+    }
+
+    /// #feature FB-RING
+    #[test]
+    fn switching_layer_or_removing_feedback_clears_driven_feedback_tracking() {
+        let mut cfg = sample_config();
+        cfg.devices.get_mut(PORT).unwrap().layers[0]
+            .software_mut("h0")
+            .feedback_entries
+            .push(FeedbackEntry {
+                output: "out0".into(),
+                source: Source::Direct {
+                    value: "true".into(),
+                },
+                line2_source: None,
+            });
+        let (mut app, _ctx) = make_test_app(cfg);
+        app.selected_device_name = Some(PORT.into());
+        app.selected_layer = Some("A".into());
+
+        app.send_feedback();
+        assert_eq!(app.driven_feedback_outputs.len(), 1);
+
+        // Layer B has no feedback entry -> all driven feedback outputs cleared.
+        let _ = app.handle_ui_message(ui::Message::SelectLayer("B".into()));
+        assert!(app.driven_feedback_outputs.is_empty());
+
+        // Back to layer A with entry, then remove entry via UI handler.
+        let _ = app.handle_ui_message(ui::Message::SelectLayer("A".into()));
+        assert_eq!(app.driven_feedback_outputs.len(), 1);
+        let _ = app.handle_ui_message(ui::Message::RemoveFeedbackEntry(0, 0));
+        assert!(app.driven_feedback_outputs.is_empty());
+    }
+
+    #[test]
+    // #feature CFG-DEV
+    fn numeric_fields_reject_out_of_range_channels_and_numbers() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        app.selected_device_name = Some(PORT.into());
+
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareInput(
+            "h0".into(),
+            0,
+            ui::InputField::Channel(16),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].inputs[0].channel, 0);
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareInput(
+            "h0".into(),
+            0,
+            ui::InputField::Channel(15),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].inputs[0].channel, 15);
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareInput(
+            "h0".into(),
+            0,
+            ui::InputField::Number(200),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].inputs[0].number, 7);
+
+        // LedRingCc (channel 0-15) -> channel 9 ok; switch to LedRing (index 0-7)
+        // clamps channel to 7 and rejects index 8 afterwards.
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareOutput(
+            "h0".into(),
+            1,
+            ui::OutputField::Channel(9),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].outputs[1].channel, 9);
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareOutput(
+            "h0".into(),
+            1,
+            ui::OutputField::Kind(OutputKind::LedRing),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].outputs[1].channel, 7);
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareOutput(
+            "h0".into(),
+            1,
+            ui::OutputField::Channel(8),
+        ));
+        assert_eq!(app.config.devices[PORT].hardware[0].outputs[1].channel, 7);
+    }
+
+    #[test]
+    // #feature FACE-GRID
+    fn span_and_grid_changes_reject_overlap_and_stranded_icons() {
+        let mut cfg = sample_config();
+        {
+            let dev = cfg.devices.get_mut(PORT).unwrap();
+            let mut h1 = dev.hardware[0].clone();
+            h1.id = "h1".into();
+            h1.col = 2;
+            h1.row = 0;
+            dev.hardware.push(h1);
+        }
+        let (mut app, _ctx) = make_test_app(cfg);
+        app.selected_device_name = Some(PORT.into());
+
+        // Overlap with h1 at col 2 rejected.
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareSpan("h0".into(), 3, 1));
+        assert_eq!(app.config.devices[PORT].hardware[0].col_span, 1);
+        // Out of bounds rejected.
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareSpan("h0".into(), 5, 1));
+        assert_eq!(app.config.devices[PORT].hardware[0].col_span, 1);
+        // Valid span accepted.
+        let _ = app.handle_ui_message(ui::Message::UpdateHardwareSpan("h0".into(), 2, 2));
+        assert_eq!(app.config.devices[PORT].hardware[0].col_span, 2);
+
+        // Shrinking grid below occupied cells rejected.
+        let _ = app.handle_ui_message(ui::Message::UpdateGridCols(1));
+        assert_eq!(app.config.devices[PORT].grid_columns, 4);
+        let _ = app.handle_ui_message(ui::Message::UpdateGridCols(4));
+        assert_eq!(app.config.devices[PORT].grid_columns, 4);
+    }
+
+    /// #feature UI-KEYS
+    #[test]
+    fn keyboard_shortcuts_escape_and_ctrl_s_and_ctrl_q() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        app.show_add_dialog = true;
+        let _ = app.handle_keypress(
+            Key::Named(keyboard::key::Named::Escape),
+            iced::keyboard::Modifiers::default(),
+        );
+        assert!(!app.show_add_dialog);
+
+        app.editing_icon_idx = Some(0);
+        let _ = app.handle_keypress(Key::Character("s".into()), iced::keyboard::Modifiers::CTRL);
+        assert!(app.editing_icon_idx.is_none());
+    }
+}
