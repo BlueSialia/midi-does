@@ -117,21 +117,40 @@ impl App {
             ui::Message::RemoveDevice(idx) => {
                 let name = self.config.device_name(idx).map(|s| s.to_string());
                 if let Some(n) = name {
+                    let port = self
+                        .config
+                        .devices
+                        .get(&n)
+                        .map(|d| d.port_name.clone())
+                        .unwrap_or_else(|| n.clone());
+                    self.clear_driven_feedback_for(&n, None);
                     self.config.remove_device(&n);
+                    self.midi_manager.disconnect(&port);
+                    self.connected_devices.remove(&port);
                     self.connected_devices.remove(&n);
                     self.output_handles.remove(&n);
                     self.active_layers.remove(&n);
                     self.visual_values.retain(|(dn, _), _| dn != &n);
-                    self.last_feedback_result.retain(|k, _| k.device != n);
+                    self.last_input_value.retain(|k, _| k.device != n);
+                    self.clear_feedback_state(&n);
+                    if self
+                        .learn_target
+                        .as_ref()
+                        .is_some_and(|(dev, _, _)| dev == &n)
+                    {
+                        self.learn_target = None;
+                    }
                     self.mark_dirty();
                     if self.selected_device_name.as_deref() == Some(&n) {
                         self.selected_device_name = None;
                         self.selected_layer = None;
                         self.clear_editing();
                     }
+                    self.send_feedback();
                 }
                 Task::none()
             }
+            ui::Message::QuitApp => self.request_quit(),
             ui::Message::AddDeviceClicked => {
                 let all = self.midi_manager.available_ports();
                 let configured: Vec<_> =

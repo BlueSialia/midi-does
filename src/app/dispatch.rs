@@ -35,7 +35,8 @@ impl App {
                 controller,
                 value,
             } => {
-                if let Some((device, hw_id, input_idx)) = self.learn_target.clone() {
+                if self.learn_target.is_some() && self.learn_event_on_target_device(port_name) {
+                    let (device, hw_id, input_idx) = self.learn_target.clone().unwrap();
                     self.apply_learn(
                         &device,
                         &hw_id,
@@ -60,7 +61,8 @@ impl App {
                 note,
                 velocity,
             } => {
-                if let Some((device, hw_id, input_idx)) = self.learn_target.clone() {
+                if self.learn_target.is_some() && self.learn_event_on_target_device(port_name) {
+                    let (device, hw_id, input_idx) = self.learn_target.clone().unwrap();
                     self.apply_learn(&device, &hw_id, input_idx, InputKind::Note, *channel, *note);
                     return;
                 }
@@ -77,7 +79,9 @@ impl App {
                 channel,
                 value,
             } => {
-                if let Some((device, hw_id, input_idx)) = self.learn_target.clone() {
+                let scaled = (*value >> 7) as u8;
+                if self.learn_target.is_some() && self.learn_event_on_target_device(port_name) {
+                    let (device, hw_id, input_idx) = self.learn_target.clone().unwrap();
                     self.apply_learn(
                         &device,
                         &hw_id,
@@ -88,18 +92,34 @@ impl App {
                     );
                     return;
                 }
-                let scaled = (*value >> 7) as u8;
                 self.dispatch_hardware_event(port_name, InputKind::PitchBend, *channel, 0, scaled);
             }
             MidiEvent::SysEx { port_name, data } => {
-                let hex: String = data
+                const MAX_HEX_BYTES: usize = 128;
+                let mut hex = data
                     .iter()
+                    .take(MAX_HEX_BYTES)
                     .map(|b| format!("{b:02X}"))
                     .collect::<Vec<_>>()
                     .join(" ");
+                if data.len() > MAX_HEX_BYTES {
+                    hex.push_str(" ...");
+                }
                 self.push_monitor(format!("SX: {port_name}  {hex}"));
             }
         }
+    }
+
+    fn learn_event_on_target_device(&self, event_port: &str) -> bool {
+        let Some((target_device, _, _)) = &self.learn_target else {
+            return false;
+        };
+        target_device == event_port
+            || self
+                .config
+                .devices
+                .get(target_device)
+                .is_some_and(|d| d.port_name == event_port)
     }
 
     fn apply_learn(

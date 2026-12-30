@@ -122,10 +122,12 @@ impl App {
             if let Some(device) = self.config.devices.get(&name)
                 && !available.contains(&device.port_name)
             {
-                self.connected_devices.remove(&device.port_name);
-                if self.output_handles.remove(&name).is_some() {
-                    self.clear_feedback_state(&name);
-                }
+                let port = device.port_name.clone();
+                self.connected_devices.remove(&port);
+                self.midi_manager.disconnect(&port);
+                self.output_handles.remove(&name);
+                self.clear_feedback_state(&name);
+                self.last_input_value.retain(|k, _| k.device != name);
             }
         }
 
@@ -134,21 +136,27 @@ impl App {
                 Some(p) => p,
                 None => continue,
             };
-            if self.connected_devices.contains(&port) {
+            if !available.contains(&port) {
                 continue;
             }
-            match self.midi_manager.connect(&port) {
-                Ok(()) => {
-                    self.connected_devices.insert(port.clone());
+            if !self.midi_manager.is_input_connected(&port) {
+                match self.midi_manager.connect(&port) {
+                    Ok(()) => {
+                        self.connected_devices.insert(port.clone());
+                    }
+                    Err(e) => log::debug!("Hotplug input retry failed for {port}: {e}"),
                 }
-                Err(e) => log::debug!("Hotplug retry failed for {port}: {e}"),
             }
-            if !self.output_handles.contains_key(&name)
-                && let Ok(h) = self.midi_manager.connect_output(&port)
-            {
-                self.output_handles.insert(name.clone(), h);
-                self.clear_feedback_state(&name);
-                self.send_feedback_for_device(&name);
+            // Output handles reconnect independently of input availability.
+            if !self.output_handles.contains_key(&name) {
+                match self.midi_manager.connect_output(&port) {
+                    Ok(h) => {
+                        self.output_handles.insert(name.clone(), h);
+                        self.clear_feedback_state(&name);
+                        self.send_feedback();
+                    }
+                    Err(e) => log::debug!("Hotplug output retry failed for {port}: {e}"),
+                }
             }
         }
     }

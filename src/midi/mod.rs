@@ -68,6 +68,27 @@ impl MidiManager {
         }
     }
 
+    /// Recreates the ALSA input client if initialization failed at startup.
+    /// Returns `true` when `midi_input` is available after the call.
+    pub fn ensure_initialized(&mut self) -> bool {
+        if self.midi_input.is_none() {
+            match MidiInput::new("midi-does") {
+                Ok(input) => self.midi_input = Some(input),
+                Err(e) => log::debug!("MIDI re-init failed: {e}"),
+            }
+        }
+        self.midi_input.is_some()
+    }
+
+    /// Drops the input connection for `port_name`, closing its ALSA port.
+    pub fn disconnect(&mut self, port_name: &str) {
+        drop(self.connections.remove(port_name));
+    }
+
+    pub fn is_input_connected(&self, port_name: &str) -> bool {
+        self.connections.contains_key(port_name)
+    }
+
     pub fn available_ports(&self) -> Vec<PortInfo> {
         let Some(input) = &self.midi_input else {
             return Vec::new();
@@ -153,18 +174,36 @@ impl MidiManager {
 }
 
 impl MidiOutputHandle {
-    pub fn send_note(&mut self, channel: u8, note: u8, velocity: u8) {
+    pub fn send_note(&mut self, channel: u8, note: u8, velocity: u8) -> bool {
         let msg = [0x90 | (channel & 0x0F), note.min(127), velocity.min(127)];
-        let _ = self._conn.send(&msg);
+        match self._conn.send(&msg) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("MIDI send_note failed: {e}");
+                false
+            }
+        }
     }
 
-    pub fn send_cc(&mut self, channel: u8, controller: u8, value: u8) {
+    pub fn send_cc(&mut self, channel: u8, controller: u8, value: u8) -> bool {
         let msg = [0xB0 | (channel & 0x0F), controller.min(127), value.min(127)];
-        let _ = self._conn.send(&msg);
+        match self._conn.send(&msg) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("MIDI send_cc failed: {e}");
+                false
+            }
+        }
     }
 
-    pub fn send_sysex(&mut self, data: &[u8]) {
-        let _ = self._conn.send(data);
+    pub fn send_sysex(&mut self, data: &[u8]) -> bool {
+        match self._conn.send(data) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("MIDI send_sysex failed: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -248,8 +287,8 @@ pub(crate) fn handle_midi_message(
         // Note Off (0x80) is ignored so actions fire only once, on Note On.
         0x80 => {}
         0xE0 if message.len() >= 3 => {
-            let lsb = message[1] as u16;
-            let msb = message[2] as u16;
+            let lsb = (message[1] & 0x7F) as u16;
+            let msb = (message[2] & 0x7F) as u16;
             let value = lsb | (msb << 7);
             let _ = sender.send(MidiEvent::PitchBend {
                 port_name: port_name.to_string(),
@@ -364,6 +403,32 @@ mod tests {
             }
             other => panic!("Expected PitchBend event, got {other:?}"),
         }
+    }
+
+    /// #feature MIDI-PB — pitch bend data bytes are masked to 7 bits so
+    /// malformed bytes cannot produce a value above 16383.
+    #[test]
+    fn test_pitch_bend_masks_data_bytes() {
+        let event = collect_event(&[0xE0, 0xFF, 0xFF]);
+        match event {
+            Some(MidiEvent::PitchBend { value, .. }) => assert_eq!(value, 0x3FFF),
+            other => panic!("Expected PitchBend event, got {other:?}"),
+        }
+        let event = collect_event(&[0xE0, 0x80, 0x80]);
+        match event {
+            Some(MidiEvent::PitchBend { value, .. }) => assert_eq!(value, 0),
+            other => panic!("Expected PitchBend event, got {other:?}"),
+        }
+    }
+
+    /// #feature MIDI-PORTS — a dead manager reports no active input
+    /// connections and disconnecting an unknown port is a no-op.
+    #[test]
+    fn test_disconnect_and_is_input_connected() {
+        let mut manager = MidiManager::dead();
+        assert!(!manager.is_input_connected("X-Touch"));
+        manager.disconnect("X-Touch");
+        assert!(!manager.is_input_connected("X-Touch"));
     }
 
     /// #feature MIDI-SX — test SysEx message
