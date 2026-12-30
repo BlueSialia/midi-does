@@ -136,11 +136,13 @@ impl iced::widget::canvas::Program<FaceplateMessage> for FaceplateState {
             let cs = self.cell_size(bounds.size());
             let go = self.grid_origin(bounds.size());
             if let Some((col, row)) = cell_at(cursor, go, cs, self.grid_columns, self.grid_rows) {
+                let (col16, row16) = (u16::from(col), u16::from(row));
                 let occupied = self.hardware.iter().any(|icon| {
-                    col >= icon.col
-                        && col < icon.col + icon.col_span
-                        && row >= icon.row
-                        && row < icon.row + icon.row_span
+                    let (ic, ir) = (u16::from(icon.col), u16::from(icon.row));
+                    col16 >= ic
+                        && col16 < ic + u16::from(icon.col_span)
+                        && row16 >= ir
+                        && row16 < ir + u16::from(icon.row_span)
                 });
                 if !occupied {
                     return Some(

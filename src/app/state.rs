@@ -7,12 +7,34 @@ use log::error;
 
 use crate::config::{
     ControlRef, DeviceConfig, HardwareDef, HardwareInput, HardwareOutput, InputKind, LayerDef,
-    OutputKind, SoftwareDef,
+    OutputKind, SoftwareDef, Source,
 };
+
+fn rename_hardware_input_in_sources(software: &mut SoftwareDef, old: &str, new: &str) {
+    let mut rename = |node: &mut Source| {
+        if let Source::HardwareInput { input_label } = node
+            && input_label == old
+        {
+            *input_label = new.to_string();
+        }
+    };
+    for fe in &mut software.feedback_entries {
+        fe.source.visit_mut(&mut rename);
+        if let Some(s2) = &mut fe.line2_source {
+            s2.visit_mut(&mut rename);
+        }
+    }
+    if let Some(vs) = &mut software.visual_source {
+        vs.visit_mut(&mut rename);
+    }
+}
 use crate::pipewire::PwEvent;
 use crate::tray::TrayMessage;
 
-use super::feedback::{FeedbackOutput, apply_feedback_to_handle};
+use super::feedback::{
+    FeedbackOutput, accept_seq, apply_feedback_to_handle, is_current_feedback_result,
+    should_write_feedback,
+};
 use super::{App, AppMessage, next_input_label, next_output_label, take_at};
 
 impl App {
@@ -172,7 +194,7 @@ impl App {
         self.config.devices.get_mut(&name)
     }
 
-    fn hardware(&self, hw_id: &str) -> Option<&HardwareDef> {
+    pub(super) fn hardware(&self, hw_id: &str) -> Option<&HardwareDef> {
         self.selected_device()?
             .hardware
             .iter()
@@ -308,6 +330,8 @@ impl App {
             });
             self.clear_selected_control_state(|s| &mut s.last_input_value, hw_id, &removed);
             self.mark_dirty();
+            self.send_feedback();
+            self.send_visual_evaluation();
         }
     }
 
@@ -319,20 +343,30 @@ impl App {
             self.for_each_icon_mut(hw_id, |software| {
                 software.feedback_entries.retain(|fe| fe.output != removed);
             });
-            self.clear_selected_control_state(|s| &mut s.last_feedback_result, hw_id, &removed);
             self.mark_dirty();
+            self.send_feedback();
         }
     }
 
     pub(super) fn rename_hardware_input(&mut self, hw_id: &str, idx: usize, label: String) {
-        let Some(old) = self
-            .hardware(hw_id)
-            .and_then(|h| h.inputs.get(idx))
-            .map(|i| i.label.clone())
-        else {
+        let Some(hw) = self.hardware(hw_id) else {
             return;
         };
+        let Some(input) = hw.inputs.get(idx) else {
+            return;
+        };
+        let old = input.label.clone();
         if old == label {
+            return;
+        }
+        if label.is_empty()
+            || hw
+                .inputs
+                .iter()
+                .enumerate()
+                .any(|(i, inp)| i != idx && inp.label == label)
+        {
+            self.status_message = format!("Input label '{label}' is empty or already in use");
             return;
         }
         self.mutate_hardware_endpoint(hw_id, |hw| {
@@ -346,20 +380,33 @@ impl App {
                     se.input = label.clone();
                 }
             }
+            rename_hardware_input_in_sources(software, &old, &label);
         });
         self.clear_selected_control_state(|s| &mut s.last_input_value, hw_id, &old);
         self.mark_dirty();
+        self.send_feedback();
+        self.send_visual_evaluation();
     }
 
     pub(super) fn rename_hardware_output(&mut self, hw_id: &str, idx: usize, label: String) {
-        let Some(old) = self
-            .hardware(hw_id)
-            .and_then(|h| h.outputs.get(idx))
-            .map(|o| o.label.clone())
-        else {
+        let Some(hw) = self.hardware(hw_id) else {
             return;
         };
+        let Some(output) = hw.outputs.get(idx) else {
+            return;
+        };
+        let old = output.label.clone();
         if old == label {
+            return;
+        }
+        if label.is_empty()
+            || hw
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(i, out)| i != idx && out.label == label)
+        {
+            self.status_message = format!("Output label '{label}' is empty or already in use");
             return;
         }
         self.mutate_hardware_endpoint(hw_id, |hw| {

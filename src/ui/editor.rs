@@ -66,11 +66,17 @@ fn endpoint_row<'a>(
         .width(Length::Fixed(60.0))
         .size(11.0);
     let ch_input = text_input("ch", &channel.to_string())
-        .on_input(move |s| set_channel(s.parse().unwrap_or(0)))
+        .on_input(move |s| match s.parse::<u8>() {
+            Ok(v) => set_channel(v),
+            Err(_) => Message::Nop,
+        })
         .width(Length::Fixed(35.0))
         .size(11.0);
     let num_input = text_input("num", &number.to_string())
-        .on_input(move |s| set_number(s.parse().unwrap_or(0)))
+        .on_input(move |s| match s.parse::<u8>() {
+            Ok(v) => set_number(v),
+            Err(_) => Message::Nop,
+        })
         .width(Length::Fixed(35.0))
         .size(11.0);
 

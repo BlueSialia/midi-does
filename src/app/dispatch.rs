@@ -191,36 +191,8 @@ impl App {
             .flat_map(|se| se.actions.clone())
             .collect();
 
-        let layer_switch: Option<String> = software
-            .signal_entries
-            .iter()
-            .filter(|se| se.input == input_label)
-            .flat_map(|se| &se.actions)
-            .find_map(|a| {
-                if let Action::SelectLayer { layer } = a {
-                    Some(layer.clone())
-                } else {
-                    None
-                }
-            });
-
-        if let Some(new_layer) = layer_switch {
-            let exists = self
-                .config
-                .devices
-                .get(port_name)
-                .is_some_and(|d| d.layers.iter().any(|l| l.name == new_layer));
-            if exists {
-                self.active_layers
-                    .insert(port_name.to_string(), new_layer.clone());
-                // Keep the UI in sync when the triggering device is the one selected.
-                if self.selected_device_name.as_deref() == Some(port_name) {
-                    self.selected_layer = Some(new_layer);
-                }
-                self.clear_editing();
-            }
-        }
-
+        // Actions run sequentially so `SelectLayer` takes effect at its position
+        // in the list (actions before it still operate on the originating layer).
         for action in &actions_to_execute {
             self.execute_action(action, raw, port_name);
         }

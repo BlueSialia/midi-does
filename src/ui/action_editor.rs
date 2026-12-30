@@ -245,15 +245,23 @@ fn midi_send_params<'a>(
     let mut widgets: Vec<Element<'a, Message>> = Vec::new();
     for (i, (label, value)) in fields.iter().copied().enumerate() {
         widgets.push(text(label).size(11.0).into());
+        let current_fields = fields;
+        let set = set.clone();
+        let base_action = action.clone();
+        // Channel is field 0 for MidiSend actions and must be 0-15, while
+        // note/CC/value must be 0-127.
+        let max_val = if i == 0 { 15 } else { 127 };
         let input = text_input(label, &value.to_string())
-            .on_input(update_action(icon_idx, se_idx, a_idx, action.clone(), {
-                let set = set.clone();
-                move |a, s: String| {
-                    let mut vals = fields.map(|(_, v)| v);
-                    vals[i] = s.parse().unwrap_or(0);
-                    set(a, vals);
+            .on_input(move |s: String| match s.parse::<u8>() {
+                Ok(v) if v <= max_val => {
+                    let mut next = base_action.clone();
+                    let mut vals = current_fields.map(|(_, v)| v);
+                    vals[i] = v;
+                    set(&mut next, vals);
+                    Message::UpdateSignalAction(icon_idx, se_idx, a_idx, next)
                 }
-            }))
+                _ => Message::Nop,
+            })
             .width(Length::Fixed(widths[i]))
             .size(11.0);
         widgets.push(input.into());

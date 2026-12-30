@@ -124,11 +124,17 @@ fn layer_picker_row<'a>(app: &'a App, device: &'a DeviceConfig) -> Element<'a, M
     };
 
     let col_input = text_input("cols", &device.grid_columns.to_string())
-        .on_input(|s| Message::UpdateGridCols(s.parse().unwrap_or(8)))
+        .on_input(|s| match s.parse::<u8>() {
+            Ok(v) if v >= 1 => Message::UpdateGridCols(v),
+            _ => Message::Nop,
+        })
         .width(Length::Fixed(40.0))
         .size(12.0);
     let row_input = text_input("rows", &device.grid_rows.to_string())
-        .on_input(|s| Message::UpdateGridRows(s.parse().unwrap_or(4)))
+        .on_input(|s| match s.parse::<u8>() {
+            Ok(v) if v >= 1 => Message::UpdateGridRows(v),
+            _ => Message::Nop,
+        })
         .width(Length::Fixed(40.0))
         .size(12.0);
 

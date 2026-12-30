@@ -112,6 +112,61 @@ impl Source {
         }
     }
 
+    /// Whether this source tree contains any `Source::Custom` shell command.
+    pub fn has_custom(&self) -> bool {
+        self.any_node(&|s| matches!(s, Source::Custom { .. }))
+    }
+
+    /// Whether this source tree contains any `Source::Blink` node.
+    pub fn has_blink(&self) -> bool {
+        self.any_node(&|s| matches!(s, Source::Blink { .. }))
+    }
+
+    fn any_node(&self, pred: &impl Fn(&Source) -> bool) -> bool {
+        if pred(self) {
+            return true;
+        }
+        match self {
+            Source::If {
+                condition,
+                then_source,
+                else_source,
+            } => {
+                condition.left.any_node(pred)
+                    || condition.right.any_node(pred)
+                    || then_source.any_node(pred)
+                    || else_source.any_node(pred)
+            }
+            Source::RingRange { source, .. } => source.any_node(pred),
+            Source::Blink { a, b, .. } => a.any_node(pred) || b.any_node(pred),
+            _ => false,
+        }
+    }
+
+    /// Visit this source and every nested source (including `If` comparison
+    /// operands, branches, `RingRange` inner source, and `Blink` branches).
+    pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut Source)) {
+        f(self);
+        match self {
+            Source::If {
+                condition,
+                then_source,
+                else_source,
+            } => {
+                condition.left.visit_mut(f);
+                condition.right.visit_mut(f);
+                then_source.visit_mut(f);
+                else_source.visit_mut(f);
+            }
+            Source::RingRange { source, .. } => source.visit_mut(f),
+            Source::Blink { a, b, .. } => {
+                a.visit_mut(f);
+                b.visit_mut(f);
+            }
+            _ => {}
+        }
+    }
+
     fn node_at_mut(&mut self, path: &[SourceBranch]) -> &mut Source {
         let mut node = self;
         for &branch in path {

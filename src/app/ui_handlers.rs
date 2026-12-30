@@ -3,13 +3,110 @@ use iced::keyboard::{self, Key};
 
 use crate::actions::Action;
 use crate::config::{
-    DeviceConfig, FeedbackEntry, HardwareDef, LayerDef, SignalEntry, SoftwareDef, Source,
-    default_grid_cols, default_grid_rows, default_layers,
+    DeviceConfig, FeedbackEntry, HardwareDef, LayerDef, OutputKind, SignalEntry, SoftwareDef,
+    Source, default_grid_cols, default_grid_rows, default_layers,
 };
 use crate::ui;
 use crate::ui::faceplate;
 
 use super::{App, AppMessage, next_hardware_id, take_at, valid_layer_rename};
+
+fn rename_layer_in_source(source: &mut Source, old: &str, new: &str) {
+    source.visit_mut(&mut |node| {
+        if let Source::LayerActive { layer } = node
+            && layer == old
+        {
+            *layer = new.to_string();
+        }
+    });
+}
+
+/// Rewrite `SelectLayer` actions and `LayerActive` sources across all layers of
+/// a device when a layer is renamed.
+fn cascade_layer_rename(device: &mut DeviceConfig, old: &str, new: &str) {
+    for layer in &mut device.layers {
+        for icon in &mut layer.icons {
+            let sw = &mut icon.software;
+            for se in &mut sw.signal_entries {
+                for action in &mut se.actions {
+                    if let Action::SelectLayer { layer: l } = action
+                        && l == old
+                    {
+                        *l = new.to_string();
+                    }
+                }
+            }
+            for fe in &mut sw.feedback_entries {
+                rename_layer_in_source(&mut fe.source, old, new);
+                if let Some(s2) = &mut fe.line2_source {
+                    rename_layer_in_source(s2, old, new);
+                }
+            }
+            if let Some(vs) = &mut sw.visual_source {
+                rename_layer_in_source(vs, old, new);
+            }
+        }
+    }
+}
+
+fn span_overlaps(a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)) -> bool {
+    let (ac, ar, acs, ars) = (
+        u16::from(a.0),
+        u16::from(a.1),
+        u16::from(a.2),
+        u16::from(a.3),
+    );
+    let (bc, br, bcs, brs) = (
+        u16::from(b.0),
+        u16::from(b.1),
+        u16::from(b.2),
+        u16::from(b.3),
+    );
+    ac < bc + bcs && bc < ac + acs && ar < br + brs && br < ar + ars
+}
+
+fn span_fits_grid(col: u8, row: u8, cs: u8, rs: u8, cols: u8, rows: u8) -> bool {
+    cs >= 1
+        && rs >= 1
+        && u16::from(col) + u16::from(cs) <= u16::from(cols)
+        && u16::from(row) + u16::from(rs) <= u16::from(rows)
+}
+
+fn span_change_valid(device: &DeviceConfig, hw_id: &str, cs: u8, rs: u8) -> bool {
+    let Some(icon) = device.hardware.iter().find(|h| h.id == hw_id) else {
+        return false;
+    };
+    if !span_fits_grid(
+        icon.col,
+        icon.row,
+        cs,
+        rs,
+        device.grid_columns,
+        device.grid_rows,
+    ) {
+        return false;
+    }
+    let new_rect = (icon.col, icon.row, cs, rs);
+    !device
+        .hardware
+        .iter()
+        .filter(|h| h.id != hw_id)
+        .any(|other| {
+            span_overlaps(
+                new_rect,
+                (other.col, other.row, other.col_span, other.row_span),
+            )
+        })
+}
+
+fn grid_resize_valid(device: &DeviceConfig, cols: u8, rows: u8) -> bool {
+    cols >= 1
+        && rows >= 1
+        && device
+            .hardware
+            .iter()
+            .all(|h| span_fits_grid(h.col, h.row, h.col_span, h.row_span, cols, rows))
+}
 
 impl App {
     pub(super) fn handle_ui_message(&mut self, msg: ui::Message) -> Task<AppMessage> {
@@ -87,6 +184,7 @@ impl App {
                             layer.name = new.clone();
                         }
                     }
+                    cascade_layer_rename(device, &old, &new);
                     self.mark_dirty();
                     renamed = true;
                 }
@@ -219,10 +317,18 @@ impl App {
                 Task::none()
             }
             ui::Message::UpdateHardwareSpan(id, cs, rs) => {
-                if let Some(hw) = self.hardware_mut(&id) {
-                    hw.col_span = cs.max(1);
-                    hw.row_span = rs.max(1);
-                    self.mark_dirty();
+                let valid = self
+                    .selected_device()
+                    .is_some_and(|d| span_change_valid(d, &id, cs, rs));
+                if valid {
+                    if let Some(hw) = self.hardware_mut(&id) {
+                        hw.col_span = cs;
+                        hw.row_span = rs;
+                        self.mark_dirty();
+                    }
+                } else {
+                    self.status_message =
+                        "Span rejected: exceeds grid bounds or overlaps another icon".into();
                 }
                 Task::none()
             }
@@ -279,7 +385,14 @@ impl App {
                 Task::none()
             }
             ui::Message::UpdateHardwareInput(hw_id, idx, field) => {
-                if let Some(input) = self.hardware_input_mut(&hw_id, idx) {
+                let bounds_err = match field {
+                    ui::InputField::Channel(ch) if ch > 15 => Some("Channel must be 0-15"),
+                    ui::InputField::Number(num) if num > 127 => Some("Number must be 0-127"),
+                    _ => None,
+                };
+                if let Some(msg) = bounds_err {
+                    self.status_message = msg.into();
+                } else if let Some(input) = self.hardware_input_mut(&hw_id, idx) {
                     match field {
                         ui::InputField::Kind(kind) => input.kind = kind,
                         ui::InputField::Channel(ch) => input.channel = ch,
@@ -298,13 +411,44 @@ impl App {
                 Task::none()
             }
             ui::Message::UpdateHardwareOutput(hw_id, idx, field) => {
-                if let Some(output) = self.hardware_output_mut(&hw_id, idx) {
+                let max_ch = self
+                    .hardware(&hw_id)
+                    .and_then(|h| h.outputs.get(idx))
+                    .map(|out| {
+                        let kind = match field {
+                            ui::OutputField::Kind(k) => k,
+                            _ => out.kind,
+                        };
+                        match kind {
+                            OutputKind::Led | OutputKind::LedRingCc => 15,
+                            OutputKind::LedRing | OutputKind::Scribble => 7,
+                        }
+                    })
+                    .unwrap_or(15);
+                let bounds_err = match field {
+                    ui::OutputField::Channel(ch) if ch > max_ch => {
+                        Some("Channel/index out of range for this output kind")
+                    }
+                    ui::OutputField::Number(num) if num > 127 => Some("Number must be 0-127"),
+                    _ => None,
+                };
+                if let Some(msg) = bounds_err {
+                    self.status_message = msg.into();
+                } else if let Some(output) = self.hardware_output_mut(&hw_id, idx) {
                     match field {
-                        ui::OutputField::Kind(kind) => output.kind = kind,
+                        ui::OutputField::Kind(kind) => {
+                            output.kind = kind;
+                            if matches!(kind, OutputKind::LedRing | OutputKind::Scribble)
+                                && output.channel > 7
+                            {
+                                output.channel = 7;
+                            }
+                        }
                         ui::OutputField::Channel(ch) => output.channel = ch,
                         ui::OutputField::Number(num) => output.number = num,
                     }
                     self.mark_dirty();
+                    self.send_feedback();
                 }
                 Task::none()
             }
