@@ -14,16 +14,21 @@ pub struct PwObject {
 }
 
 impl PwObject {
-    /// Finds an object by numeric ID, exact name, or name substring, in that order.
+    /// Finds an object by exact name first, then by numeric ID string.
+    ///
+    /// Exact-name matching takes precedence so a node literally named
+    /// `"42"` wins over the node with id `42`. Substring matching is
+    /// deliberately not supported: it can silently resolve a target to the
+    /// wrong node (e.g. `"alsa_output.hdmi"` matching
+    /// `"output.media-sink_alsa_output.hdmi"`).
     pub fn find<'a>(objects: &'a [Self], target: &str) -> Option<&'a Self> {
         if target.is_empty() {
             return None;
         }
         objects
             .iter()
-            .find(|o| o.id.to_string() == target)
-            .or_else(|| objects.iter().find(|o| o.name == target))
-            .or_else(|| objects.iter().find(|o| o.name.contains(target)))
+            .find(|o| o.name == target)
+            .or_else(|| objects.iter().find(|o| o.id.to_string() == target))
     }
 }
 
@@ -76,4 +81,82 @@ pub enum PwEvent {
     },
     Connected,
     Disconnected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(id: u32, name: &str) -> PwObject {
+        PwObject {
+            id,
+            object_type: PwObjectType::Sink,
+            name: name.into(),
+            description: name.into(),
+            volume: None,
+            muted: false,
+        }
+    }
+
+    /// #feature PW-VOL — exact name and numeric id both resolve.
+    #[test]
+    fn test_find_exact_name_and_numeric_id() {
+        let objects = vec![obj(1, "alsa_output.hdmi"), obj(2, "alsa_input.usb")];
+        assert_eq!(
+            PwObject::find(&objects, "alsa_output.hdmi").map(|o| o.id),
+            Some(1)
+        );
+        assert_eq!(PwObject::find(&objects, "2").map(|o| o.id), Some(2));
+    }
+
+    /// #feature PW-VOL — substring must not match, or controlling a target
+    /// could silently hit the wrong node.
+    #[test]
+    fn test_find_substring_returns_none() {
+        let objects = vec![obj(1, "output.media-sink_alsa_output.hdmi")];
+        assert_eq!(PwObject::find(&objects, "alsa_output.hdmi"), None);
+        assert_eq!(PwObject::find(&objects, "hdmi"), None);
+        assert_eq!(PwObject::find(&objects, "missing"), None);
+    }
+
+    /// #feature PW-VOL — empty target never matches.
+    #[test]
+    fn test_find_empty_returns_none() {
+        let objects = vec![obj(1, "sink")];
+        assert_eq!(PwObject::find(&objects, ""), None);
+    }
+
+    /// #feature PW-VOL — a node literally named like a numeric id wins over
+    /// the node carrying that id, so exact names are checked first.
+    #[test]
+    fn test_find_exact_name_beats_numeric_id() {
+        let objects = vec![obj(42, "forty-two"), obj(99, "42")];
+        assert_eq!(PwObject::find(&objects, "42").map(|o| o.id), Some(99));
+        assert_eq!(
+            PwObject::find(&objects, "forty-two").map(|o| o.id),
+            Some(42)
+        );
+    }
+
+    /// #feature PW-VOL — duplicate-ish names that merely extend an exact
+    /// name do not shadow it (and do not match a shorter target).
+    #[test]
+    fn test_find_duplicate_substring_names_stay_exact() {
+        let objects = vec![
+            obj(1, "output.media-sink_alsa_output.hdmi"),
+            obj(2, "alsa_output.hdmi"),
+        ];
+        assert_eq!(
+            PwObject::find(&objects, "alsa_output.hdmi").map(|o| o.id),
+            Some(2)
+        );
+        assert_eq!(
+            PwObject::find(&objects, "output.media-sink_alsa_output.hdmi").map(|o| o.id),
+            Some(1)
+        );
+        assert_eq!(
+            PwObject::find(&objects, "media-sink_alsa_output.hdmi"),
+            None
+        );
+    }
 }

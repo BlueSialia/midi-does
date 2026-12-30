@@ -1,15 +1,140 @@
-use std::process::Command as ShellCommand;
+use std::process::{Command as ShellCommand, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use log::error;
 
-use crate::actions::Action;
+use crate::actions::{Action, VolumeTarget};
 use crate::config::{ControlRef, InputKind};
 use crate::midi::MidiEvent;
-use crate::pipewire::PwCommand;
+use crate::pipewire::{PwCommand, PwObject, PwObjectType};
 
-use super::feedback::{find_pw_object, route_is_active_with_edges};
-use super::{App, VOLUME_FIGHT_WINDOW, VolumeParams, apply_volume, user_shell};
+use super::feedback::route_is_active_with_edges;
+use super::{App, VOLUME_FIGHT_WINDOW, VolumeParams, apply_volume, resolve_shell};
+
+const MAX_CONCURRENT_COMMANDS: usize = 32;
+static ACTIVE_COMMANDS: AtomicUsize = AtomicUsize::new(0);
+
+fn spawn_action_command(command: &str, shell: Option<&str>) -> Result<(), String> {
+    let mut cmd = ShellCommand::new(resolve_shell(shell));
+    cmd.arg("-c").arg(command).stdin(Stdio::null());
+    spawn_reaped(&mut cmd)
+}
+
+fn spawn_reaped(command: &mut std::process::Command) -> Result<(), String> {
+    if ACTIVE_COMMANDS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            if c < MAX_CONCURRENT_COMMANDS {
+                Some(c + 1)
+            } else {
+                None
+            }
+        })
+        .is_err()
+    {
+        return Err(format!(
+            "RunCommand skipped: at most {MAX_CONCURRENT_COMMANDS} commands may run concurrently"
+        ));
+    }
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            ACTIVE_COMMANDS.fetch_sub(1, Ordering::Relaxed);
+            return Err(format!("RunCommand failed to spawn: {e}"));
+        }
+    };
+    // One waiter thread per child: a long-lived command never head-of-line
+    // blocks reaping shorter commands behind it.
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+        ACTIVE_COMMANDS.fetch_sub(1, Ordering::Relaxed);
+    }) {
+        error!("Failed to spawn command waiter thread: {e}");
+        ACTIVE_COMMANDS.fetch_sub(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Substitute `$RAW_VALUE`, `${RAW_VALUE}`, `$NORM_VALUE`, `${NORM_VALUE}`, and
+/// `$BANK_OFFSET` without rewriting longer variable names like `$RAW_VALUE2`.
+fn substitute_command_vars(command: &str, raw_value: u8, bank_offset: u8) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len() + 8);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars.get(i + 1) == Some(&'{') {
+            if let Some(close_rel) = chars[i + 2..].iter().position(|&c| c == '}') {
+                let close = i + 2 + close_rel;
+                let name: String = chars[i + 2..close].iter().collect();
+                if let Some(rep) = replacement_for_var(&name, raw_value, bank_offset) {
+                    out.push_str(&rep);
+                    i = close + 1;
+                    continue;
+                }
+                out.extend(&chars[i..=close]);
+                i = close + 1;
+                continue;
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        let name: String = chars[i + 1..end].iter().collect();
+        if let Some(rep) = replacement_for_var(&name, raw_value, bank_offset) {
+            out.push_str(&rep);
+        } else {
+            out.extend(&chars[i..end]);
+        }
+        i = end;
+    }
+    out
+}
+
+fn replacement_for_var(name: &str, raw_value: u8, bank_offset: u8) -> Option<String> {
+    match name {
+        "RAW_VALUE" => Some(raw_value.to_string()),
+        "NORM_VALUE" => Some(format!("{:.4}", raw_value as f64 / 127.0)),
+        "BANK_OFFSET" => Some(bank_offset.to_string()),
+        _ => None,
+    }
+}
+
+fn matches_volume_target(object_type: PwObjectType, target_kind: VolumeTarget) -> bool {
+    match target_kind {
+        VolumeTarget::Endpoint => matches!(object_type, PwObjectType::Sink | PwObjectType::Source),
+        VolumeTarget::Stream => object_type == PwObjectType::Stream,
+    }
+}
+
+/// Resolve a PipeWire target by exact node name (or numeric id string) filtered
+/// to the configured target kind. Substring matching is intentionally avoided
+/// so volume/mute commands never land on a similarly named object.
+fn resolve_target_filtered<'a>(
+    objects: &'a [PwObject],
+    target: &str,
+    matches_kind: impl Fn(PwObjectType) -> bool,
+) -> Option<&'a PwObject> {
+    if target.is_empty() {
+        return None;
+    }
+    objects
+        .iter()
+        .find(|o| matches_kind(o.object_type) && o.name == target)
+        .or_else(|| {
+            objects
+                .iter()
+                .find(|o| matches_kind(o.object_type) && o.id.to_string() == target)
+        })
+}
 
 impl App {
     fn push_monitor(&mut self, line: String) {
@@ -209,15 +334,16 @@ impl App {
         match action {
             Action::None => {}
             Action::SetVolume {
-                target: id,
+                target,
+                target_kind,
                 min,
                 max,
                 mode,
                 encoder,
                 step,
-                ..
             } => self.execute_volume_action(
-                id,
+                target,
+                *target_kind,
                 VolumeParams {
                     min: *min,
                     max: *max,
@@ -228,28 +354,73 @@ impl App {
                 },
             ),
             Action::ToggleMute { target } => {
-                let muted =
-                    find_pw_object(self.pw_objects.as_slice(), target).is_some_and(|o| o.muted);
-                let _ = self.pw_cmd_tx.send(PwCommand::Mute {
-                    target: target.clone(),
-                    muted: !muted,
+                let obj = resolve_target_filtered(self.pw_objects.as_slice(), target, |t| {
+                    matches!(t, PwObjectType::Sink | PwObjectType::Source)
                 });
+                let canonical_target = obj.map_or_else(|| target.clone(), |o| o.name.clone());
+                let cached_muted = obj.is_some_and(|o| o.muted);
+                let effective = self
+                    .last_mute_set
+                    .get(&canonical_target)
+                    .filter(|(_, t)| t.elapsed() < VOLUME_FIGHT_WINDOW)
+                    .map(|(m, _)| *m)
+                    .unwrap_or(cached_muted);
+                let next = !effective;
+                if self
+                    .pw_cmd_tx
+                    .send(PwCommand::Mute {
+                        target: canonical_target.clone(),
+                        muted: next,
+                    })
+                    .is_ok()
+                {
+                    self.last_mute_set
+                        .insert(canonical_target, (next, Instant::now()));
+                }
             }
             Action::RouteStream { stream_id, sink_id } => {
-                let active = route_is_active_with_edges(
+                let cached_active = route_is_active_with_edges(
                     self.pw_edges.as_slice(),
                     self.pw_objects.as_slice(),
                     stream_id,
                     sink_id,
                 );
-                let _ = self.pw_cmd_tx.send(PwCommand::Route {
-                    stream: stream_id.clone(),
-                    sink: sink_id.clone(),
-                    connect: !active,
-                });
+                let key = (stream_id.clone(), sink_id.clone());
+                let effective_active = self
+                    .last_route_set
+                    .get(&key)
+                    .filter(|(_, t)| t.elapsed() < VOLUME_FIGHT_WINDOW)
+                    .map(|(v, _)| *v)
+                    .unwrap_or(cached_active);
+                if self
+                    .pw_cmd_tx
+                    .send(PwCommand::Route {
+                        stream: stream_id.clone(),
+                        sink: sink_id.clone(),
+                        connect: !effective_active,
+                    })
+                    .is_ok()
+                {
+                    self.last_route_set
+                        .insert(key, (!effective_active, Instant::now()));
+                }
             }
-            Action::SelectLayer { .. } => {}
-            Action::RunCommand { command } => {
+            Action::SelectLayer { layer } => {
+                let exists = self
+                    .config
+                    .devices
+                    .get(device_name)
+                    .is_some_and(|d| d.layers.iter().any(|l| &l.name == layer));
+                if exists {
+                    self.active_layers
+                        .insert(device_name.to_string(), layer.clone());
+                    if self.selected_device_name.as_deref() == Some(device_name) {
+                        self.selected_layer = Some(layer.clone());
+                    }
+                    self.clear_editing();
+                }
+            }
+            Action::RunCommand { command, shell } => {
                 let bank = self
                     .config
                     .devices

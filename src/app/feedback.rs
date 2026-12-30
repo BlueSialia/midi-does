@@ -256,7 +256,7 @@ pub(super) fn find_pw_object<'a>(objects: &'a [PwObject], target: &str) -> Optio
 }
 
 pub(super) fn node_matches(node: &str, target: &str) -> bool {
-    node == target || node.contains(target)
+    node == target
 }
 
 fn resolve_node_name(pw_objects: &[PwObject], target: &str) -> String {
@@ -639,6 +639,7 @@ mod tests {
         ));
     }
 
+    /// #feature PW-OBJ — unknown targets and missing IDs do not match.
     #[test]
     fn test_find_pw_object_macro_no_match() {
         let objects = vec![PwObject {
@@ -653,6 +654,7 @@ mod tests {
         assert!(find_pw_object(&objects, "99").is_some());
     }
 
+    /// #feature PW-OBJ — lookup matches only exact names or numeric IDs.
     #[test]
     fn test_find_pw_object_by_name() {
         let objects = vec![PwObject {
@@ -664,10 +666,11 @@ mod tests {
             muted: false,
         }];
         assert_eq!(find_pw_object(&objects, "my-sink").map(|o| o.id), Some(44));
-        assert_eq!(find_pw_object(&objects, "my").map(|o| o.id), Some(44));
+        assert!(find_pw_object(&objects, "my").is_none());
         assert!(find_pw_object(&objects, "media-sink").is_none());
     }
 
+    /// #feature FACE-VIS — visual values clamp and map booleans.
     #[test]
     fn test_visual_value() {
         assert_eq!(visual_value("true"), 1.0);
@@ -680,6 +683,7 @@ mod tests {
         assert_eq!(visual_value("nonsense"), 0.0);
     }
 
+    /// #feature FB-RING — normalized ring values map to 0..=127 and clamp.
     #[test]
     fn test_ring_value() {
         assert_eq!(ring_value(0.0), 0);
@@ -726,6 +730,7 @@ mod tests {
         ));
     }
 
+    /// #feature MCU-SCRIB — scribble strips send two padded 7-byte lines.
     #[test]
     fn test_build_scribble_sysex() {
         let data = build_scribble_sysex("T1", "abc", 3);
@@ -742,6 +747,7 @@ mod tests {
         assert_eq!(&data2[14..21], b"x      ");
     }
 
+    /// #feature MCU-RING — LED rings use single-mode SysEx with a 3-bit index.
     #[test]
     fn test_build_led_ring_sysex() {
         let data = build_led_ring_sysex(0.5, 7);
@@ -795,6 +801,7 @@ mod tests {
         assert_eq!(result, "8");
     }
 
+    /// #feature FB-RING — RingRange maps the inner source into min..=max.
     #[test]
     fn test_evaluate_source_ring_range_extrapolates() {
         let in_range = Source::RingRange {
@@ -902,10 +909,13 @@ mod tests {
     #[test]
     fn test_node_matches() {
         assert!(node_matches("alsa_output.usb-sink", "alsa_output.usb-sink"));
-        assert!(node_matches("alsa_output.usb-sink:extra", "sink"));
+        assert!(!node_matches("alsa_output.usb-sink:extra", "sink"));
+        assert!(!node_matches("alsa_output.usb-sink", "alsa_output"));
         assert!(!node_matches("firefox", "spotify"));
     }
 
+    /// #feature FB-RING — routing feedback matches exact node names (or IDs
+    /// resolved to names), never partial substrings.
     #[test]
     fn test_route_is_active_with_edges() {
         let objects = vec![
@@ -946,23 +956,44 @@ mod tests {
             "firefox",
             "alsa_output.hdmi"
         ));
+
+        // Numeric IDs resolve to object names before matching edges.
+        assert!(route_is_active_with_edges(
+            edges.as_slice(),
+            objects.as_slice(),
+            "1",
+            "2"
+        ));
+
+        // Partial node names in edges must not match full node names.
+        let partial_edges = vec![("fire".to_string(), "alsa_output.hdmi".to_string())];
+        assert!(!route_is_active_with_edges(
+            partial_edges.as_slice(),
+            objects.as_slice(),
+            "firefox",
+            "alsa_output.hdmi"
+        ));
     }
 
+    /// #feature FB-RING — neutral feedback resets each output kind.
     #[test]
-    fn test_recv_drains_feedback_and_visuals_together() {
-        let bus = FeedbackBus::new();
-        bus.send_feedback(FeedbackEval {
-            env: env(),
-            jobs: Vec::new(),
-        });
-        bus.send_visuals(VisualEval {
-            env: env(),
-            jobs: Vec::new(),
-        });
-
-        let request = bus.recv().expect("bus should not be shut down");
-        assert!(request.feedback.is_some());
-        assert!(request.visuals.is_some());
+    fn test_neutral_feedback_result() {
+        assert_eq!(
+            neutral_feedback_result(OutputKind::Led),
+            FeedbackResult::Led(false)
+        );
+        assert_eq!(
+            neutral_feedback_result(OutputKind::LedRing),
+            FeedbackResult::LedRing(0.0)
+        );
+        assert_eq!(
+            neutral_feedback_result(OutputKind::LedRingCc),
+            FeedbackResult::LedRing(0.0)
+        );
+        assert_eq!(
+            neutral_feedback_result(OutputKind::Scribble),
+            FeedbackResult::Scribble(String::new(), String::new())
+        );
     }
 
     fn env() -> EvalEnv {

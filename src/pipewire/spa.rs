@@ -2,7 +2,7 @@ use pipewire::spa::param::ParamType;
 use pipewire::spa::pod::deserialize::PodDeserializer;
 use pipewire::spa::pod::serialize::PodSerializer;
 use pipewire::spa::pod::{Object, Pod, Property, Value, ValueArray};
-use pipewire::spa::utils::{Id, SpaTypes};
+use pipewire::spa::utils::{Direction, Id, SpaTypes};
 use std::io::Cursor;
 
 /// SPA property keys from spa/param/props.h (PipeWire >= 1.0), used to build
@@ -65,7 +65,9 @@ pub(super) fn parse_route(pod: &Pod) -> Option<RouteInfo> {
         return None;
     }
     let mut index = None;
-    let mut direction = 0;
+    // Direction is mandatory: defaulting a missing/invalid direction to 0
+    // (Input) would misattribute an Output route to the capture side.
+    let mut direction: Option<u32> = None;
     let mut device = None;
     let mut devices = Vec::new();
     for prop in &obj.properties {
@@ -76,9 +78,15 @@ pub(super) fn parse_route(pod: &Pod) -> Option<RouteInfo> {
                 }
             }
             k if k == SPA_PARAM_ROUTE_DIRECTION => {
-                if let Value::Id(v) = &prop.value {
-                    direction = v.0;
-                }
+                // SPA encodes the direction as an enum `Id`
+                // (`SPA_DIRECTION_INPUT` = 0, `SPA_DIRECTION_OUTPUT` = 1);
+                // accept an `Int` spelling too, but only 0/1 are valid
+                // (checked below).
+                direction = match &prop.value {
+                    Value::Id(v) => Some(v.0),
+                    Value::Int(v) => u32::try_from(*v).ok(),
+                    _ => None,
+                };
             }
             k if k == SPA_PARAM_ROUTE_DEVICE => {
                 if let Value::Int(v) = &prop.value {
@@ -94,6 +102,10 @@ pub(super) fn parse_route(pod: &Pod) -> Option<RouteInfo> {
         }
     }
     let device = device.or_else(|| devices.first().copied())?;
+    let direction = direction?;
+    if direction != Direction::Input.as_raw() && direction != Direction::Output.as_raw() {
+        return None;
+    }
     Some(RouteInfo {
         index: index?,
         direction,
@@ -119,9 +131,12 @@ pub(super) fn build_route_pod(
     if let Some(muted) = muted {
         properties.push(Property::new(SPA_PROP_MUTE, Value::Bool(muted)));
     }
+    // The nested route-props object is a Props param object, so its `id`
+    // must be `ParamType::Props` (SPA_PARAM_ROUTE_PROPS carries a Props
+    // object), not `ParamType::Route`.
     let route_props = Value::Object(Object {
         type_: SpaTypes::ObjectParamProps.as_raw(),
-        id: ParamType::Route.as_raw(),
+        id: ParamType::Props.as_raw(),
         properties,
     });
 
@@ -163,6 +178,11 @@ fn parse_props_object(obj: &Object) -> (Option<f64>, Option<bool>) {
             }
             k if k == SPA_PROP_CHANNEL_VOLUMES => {
                 if let Value::ValueArray(ValueArray::Float(v)) = &prop.value {
+                    // Representative level: the first channel. PipeWire/ACP
+                    // normally reports a uniform volume across channels;
+                    // keeping `first()` preserves the established behaviour
+                    // (and the existing tests) rather than inventing an
+                    // unverified average/max policy.
                     volume = v.first().map(|f| f64::from(*f).cbrt());
                 }
             }
@@ -289,6 +309,9 @@ mod tests {
                 }
                 k if k == SPA_PARAM_ROUTE_PROPS => {
                     if let Value::Object(props) = &prop.value {
+                        // Nested route props are a Props object.
+                        assert_eq!(props.type_, SpaTypes::ObjectParamProps.as_raw());
+                        assert_eq!(props.id, ParamType::Props.as_raw());
                         let (vol, m) = parse_props_object(props);
                         volume = vol;
                         muted = m;
@@ -359,7 +382,56 @@ mod tests {
         let route = parse_route(pod).expect("route pod parses");
         assert_eq!(route.index, 0);
         assert_eq!(route.direction, 1);
+        assert_eq!(route.direction, Direction::Output.as_raw());
         assert_eq!(route.device, 4);
         assert_eq!(route.devices, vec![4, 5, 6]);
+    }
+
+    fn route_pod_with_direction(direction: Option<Value>) -> Vec<u8> {
+        let mut properties = vec![
+            Property::new(SPA_PARAM_ROUTE_INDEX, Value::Int(2)),
+            Property::new(SPA_PARAM_ROUTE_DEVICE, Value::Int(9)),
+        ];
+        if let Some(direction) = direction {
+            properties.push(Property::new(SPA_PARAM_ROUTE_DIRECTION, direction));
+        }
+        let object = Value::Object(Object {
+            type_: SpaTypes::ObjectParamRoute.as_raw(),
+            id: ParamType::Route.as_raw(),
+            properties,
+        });
+        let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &object)
+            .expect("serialize route pod");
+        cursor.into_inner()
+    }
+
+    /// #feature PW-VOL — a Route pod without a direction is rejected rather
+    /// than defaulting to Input (0), which would poison the route cache.
+    #[test]
+    fn test_parse_route_missing_direction_is_none() {
+        let bytes = route_pod_with_direction(None);
+        let pod = Pod::from_bytes(&bytes).expect("deserialize pod");
+        assert!(parse_route(pod).is_none());
+    }
+
+    /// #feature PW-VOL — a direction that is not Input/Output is rejected.
+    #[test]
+    fn test_parse_route_invalid_direction_is_none() {
+        let bytes = route_pod_with_direction(Some(Value::Id(Id(7))));
+        let pod = Pod::from_bytes(&bytes).expect("deserialize pod");
+        assert!(parse_route(pod).is_none());
+    }
+
+    /// #feature PW-VOL — Input routes accept direction 0 as `Id` or `Int`.
+    #[test]
+    fn test_parse_route_input_direction_id_and_int() {
+        for value in [Value::Id(Id(0)), Value::Int(0)] {
+            let bytes = route_pod_with_direction(Some(value));
+            let pod = Pod::from_bytes(&bytes).expect("deserialize pod");
+            let route = parse_route(pod).expect("input route parses");
+            assert_eq!(route.direction, Direction::Input.as_raw());
+            assert_eq!(route.index, 2);
+            assert_eq!(route.device, 9);
+        }
     }
 }

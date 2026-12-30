@@ -143,7 +143,7 @@ fn apply_volume(p: &VolumeParams, current: Option<f64>) -> Option<f64> {
     match p.mode {
         VolumeMode::Absolute => {
             let range = p.max - p.min;
-            Some(p.min + (p.raw as f64 / 127.0) * range)
+            Some((p.min + (p.raw.min(127) as f64 / 127.0) * range).clamp(p.min, p.max))
         }
         VolumeMode::Relative => {
             let delta = encoder_delta(p.raw, p.encoder) as f64 * p.step;
