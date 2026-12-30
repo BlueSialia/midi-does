@@ -36,6 +36,10 @@ pub enum Action {
     },
     RunCommand {
         command: String,
+        /// Optional shell binary/path used to execute the command (`-c`).
+        /// `None` uses the user's default shell (`$SHELL`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<String>,
     },
     MidiSendNote {
         channel: u8,
@@ -160,6 +164,7 @@ impl Action {
             },
             Action::RunCommand {
                 command: String::new(),
+                shell: None,
             },
             Action::MidiSendNote {
                 channel: 0,
@@ -288,8 +293,14 @@ target = "default_sink"
     fn test_run_command_roundtrip() {
         let action = Action::RunCommand {
             command: "notify-send 'Hello, $NORM_VALUE!'".into(),
+            shell: None,
         };
         assert_eq!(roundtrip(&action), action);
+        let custom_shell = Action::RunCommand {
+            command: "echo ok".into(),
+            shell: Some("/bin/sh".into()),
+        };
+        assert_eq!(roundtrip(&custom_shell), custom_shell);
     }
 
     // #feature ACT-MIDI
@@ -356,6 +367,7 @@ target = "default_sink"
             },
             Action::RunCommand {
                 command: "echo done".into(),
+                shell: None,
             },
         ];
 

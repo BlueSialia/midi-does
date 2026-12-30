@@ -428,12 +428,10 @@ impl App {
                     .and_then(|d| self.active_layer(d, device_name))
                     .map(|l| l.bank_offset)
                     .unwrap_or(0);
-                let cmd = command
-                    .replace("$RAW_VALUE", &raw_value.to_string())
-                    .replace("$NORM_VALUE", &format!("{:.4}", raw_value as f64 / 127.0))
-                    .replace("$BANK_OFFSET", &bank.to_string());
-                if let Err(e) = ShellCommand::new(user_shell()).arg("-c").arg(&cmd).spawn() {
-                    error!("RunCommand failed: {e}");
+                let cmd = substitute_command_vars(command, raw_value, bank);
+                if let Err(e) = spawn_action_command(&cmd, shell.as_deref()) {
+                    error!("{e}");
+                    self.status_message = e;
                 }
             }
             Action::MidiSendNote {
@@ -478,30 +476,308 @@ impl App {
         self.mark_dirty();
     }
 
-    fn execute_volume_action(&mut self, id: &str, params: VolumeParams) {
+    fn execute_volume_action(&mut self, id: &str, target_kind: VolumeTarget, params: VolumeParams) {
+        let obj = resolve_target_filtered(self.pw_objects.as_slice(), id, |t| {
+            matches_volume_target(t, target_kind)
+        });
+        let key = obj.map_or_else(|| id.to_string(), |o| o.name.clone());
+        let current = if self
+            .last_volume_set
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < VOLUME_FIGHT_WINDOW)
+        {
+            self.last_set_volume.get(&key).copied()
+        } else {
+            obj.and_then(|o| o.volume)
+        };
+
         // Relative mode needs a known starting volume; when it is unknown
         // (streams/filter nodes, or before the first Props event) do nothing
         // instead of snapping the volume toward zero.
-        let Some(vol) = apply_volume(&params, self.lookup_volume(id)) else {
+        let Some(vol) = apply_volume(&params, current) else {
             return;
         };
-        let _ = self.pw_cmd_tx.send(PwCommand::Volume {
-            target: id.to_string(),
-            volume: vol,
+        let target_str = obj.map_or_else(|| id.to_string(), |o| o.name.clone());
+        if self
+            .pw_cmd_tx
+            .send(PwCommand::Volume {
+                target: target_str,
+                volume: vol,
+            })
+            .is_ok()
+        {
+            self.last_volume_set.insert(key.clone(), Instant::now());
+            self.last_set_volume.insert(key, vol);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::Action;
+    use crate::app::{make_test_app, sample_config};
+
+    const PORT: &str = "TestCtrl:Port";
+
+    fn set_actions_on_layer_a(app: &mut App, input: &str, actions: Vec<Action>) {
+        let dev = app.config.devices.get_mut(PORT).unwrap();
+        let sw = dev.layers[0].software_mut("h0");
+        sw.signal_entries.retain(|se| se.input != input);
+        sw.signal_entries.push(crate::config::SignalEntry {
+            input: input.to_string(),
+            actions,
         });
-        self.last_volume_set.insert(id.to_string(), Instant::now());
-        self.last_set_volume.insert(id.to_string(), vol);
     }
 
-    fn lookup_volume(&self, id: &str) -> Option<f64> {
-        let obj = find_pw_object(self.pw_objects.as_slice(), id)?;
-        // During the fight window, use the last-set volume so relative
-        // encoder changes have a known starting point.
-        if let Some(last) = self.last_volume_set.get(id)
-            && last.elapsed() < VOLUME_FIGHT_WINDOW
-        {
-            return self.last_set_volume.get(id).copied();
+    /// #feature ACT-LAYER
+    #[test]
+    fn select_layer_runs_in_list_order_relative_to_bank_actions() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        set_actions_on_layer_a(
+            &mut app,
+            "in0",
+            vec![
+                Action::BankIncrement,
+                Action::SelectLayer { layer: "B".into() },
+            ],
+        );
+        set_actions_on_layer_a(
+            &mut app,
+            "in1",
+            vec![
+                Action::SelectLayer { layer: "B".into() },
+                Action::BankIncrement,
+            ],
+        );
+
+        // in0: BankIncrement runs on layer A (8 -> 16), then SelectLayer("B").
+        app.handle_midi_event(MidiEvent::Cc {
+            port_name: PORT.into(),
+            channel: 0,
+            controller: 7,
+            value: 1,
+        });
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.layers[0].bank_offset, 16);
+        assert_eq!(dev.layers[1].bank_offset, 32);
+        assert_eq!(app.active_layers.get(PORT).map(String::as_str), Some("B"));
+
+        // Reset active layer to A and fire in1: SelectLayer("B") then BankIncrement on B.
+        app.active_layers.insert(PORT.into(), "A".into());
+        app.handle_midi_event(MidiEvent::Cc {
+            port_name: PORT.into(),
+            channel: 0,
+            controller: 8,
+            value: 1,
+        });
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.layers[0].bank_offset, 16);
+        assert_eq!(dev.layers[1].bank_offset, 40);
+        assert_eq!(app.active_layers.get(PORT).map(String::as_str), Some("B"));
+    }
+
+    /// #feature MIDI-CC
+    #[test]
+    fn midi_learn_only_captures_events_from_target_device_port() {
+        let mut cfg = sample_config();
+        let mut dev_b = cfg.devices.get(PORT).unwrap().clone();
+        let port_b = "OtherCtrl:Port".to_string();
+        dev_b.port_name = port_b.clone();
+        cfg.insert_device(port_b.clone(), dev_b);
+
+        let (mut app, _ctx) = make_test_app(cfg);
+        app.learn_target = Some((PORT.into(), "h0".into(), 0));
+
+        // Event on the other port must NOT satisfy learn; it falls through to
+        // normal dispatch for that port's device.
+        app.handle_midi_event(MidiEvent::Cc {
+            port_name: port_b.clone(),
+            channel: 5,
+            controller: 99,
+            value: 127,
+        });
+        assert!(app.learn_target.is_some());
+        let input0 = &app.config.devices.get(PORT).unwrap().hardware[0].inputs[0];
+        assert_eq!((input0.channel, input0.number), (0, 7));
+
+        // Event on the target port satisfies learn.
+        app.handle_midi_event(MidiEvent::Cc {
+            port_name: PORT.into(),
+            channel: 3,
+            controller: 21,
+            value: 64,
+        });
+        assert!(app.learn_target.is_none());
+        let input0 = &app.config.devices.get(PORT).unwrap().hardware[0].inputs[0];
+        assert_eq!((input0.channel, input0.number), (3, 21));
+        assert!(app.dirty);
+    }
+
+    #[test]
+    // #feature ACT-MUTE, #feature ACT-VOL
+    fn target_resolution_is_exact_and_kind_filtered() {
+        let objs = vec![
+            PwObject {
+                id: 11,
+                object_type: PwObjectType::Sink,
+                name: "shared-name".into(),
+                description: String::new(),
+                volume: Some(0.5),
+                muted: false,
+            },
+            PwObject {
+                id: 22,
+                object_type: PwObjectType::Stream,
+                name: "shared-name".into(),
+                description: String::new(),
+                volume: Some(0.4),
+                muted: false,
+            },
+        ];
+        let ep = resolve_target_filtered(&objs, "shared-name", |t| {
+            matches_volume_target(t, VolumeTarget::Endpoint)
+        });
+        assert_eq!(ep.map(|o| o.id), Some(11));
+        let st = resolve_target_filtered(&objs, "shared-name", |t| {
+            matches_volume_target(t, VolumeTarget::Stream)
+        });
+        assert_eq!(st.map(|o| o.id), Some(22));
+        assert!(
+            resolve_target_filtered(&objs, "shared", |t| {
+                matches_volume_target(t, VolumeTarget::Endpoint)
+            })
+            .is_none()
+        );
+        // Numeric id must also respect the target kind.
+        assert!(
+            resolve_target_filtered(&objs, "22", |t| {
+                matches_volume_target(t, VolumeTarget::Endpoint)
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    // #feature ACT-MUTE
+    fn toggle_mute_uses_pending_window_for_fast_double_toggle() {
+        let (mut app, ctx) = make_test_app(sample_config());
+        app.pw_objects = std::sync::Arc::new(vec![PwObject {
+            id: 11,
+            object_type: PwObjectType::Sink,
+            name: "sink-a".into(),
+            description: String::new(),
+            volume: Some(0.5),
+            muted: false,
+        }]);
+        let act = Action::ToggleMute {
+            target: "sink-a".into(),
+        };
+        app.execute_action(&act, 127, PORT);
+        app.execute_action(&act, 127, PORT);
+
+        assert!(matches!(
+            ctx.pw_cmd_rx.try_recv(),
+            Ok(PwCommand::Mute { muted: true, .. })
+        ));
+        assert!(matches!(
+            ctx.pw_cmd_rx.try_recv(),
+            Ok(PwCommand::Mute { muted: false, .. })
+        ));
+        assert!(ctx.pw_cmd_rx.try_recv().is_err());
+    }
+
+    /// #feature ACT-CMD
+    #[test]
+    fn command_substitution_handles_braces_and_longer_var_names() {
+        let s = substitute_command_vars(
+            "echo $RAW_VALUE ${NORM_VALUE} $BANK_OFFSET $RAW_VALUE2 ${UNKNOWN} $OTHER",
+            64,
+            8,
+        );
+        assert_eq!(s, "echo 64 0.5039 8 $RAW_VALUE2 ${UNKNOWN} $OTHER");
+    }
+
+    #[test]
+    fn spawn_reaped_reaps_short_children_despite_long_running_sibling() {
+        let baseline = ACTIVE_COMMANDS.load(Ordering::Relaxed);
+        let mut long_cmd = std::process::Command::new("sleep");
+        long_cmd
+            .arg("1.0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert!(spawn_reaped(&mut long_cmd).is_ok());
+
+        for _ in 0..2 {
+            let mut short_cmd = std::process::Command::new("true");
+            short_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            assert!(spawn_reaped(&mut short_cmd).is_ok());
         }
-        obj.volume
+
+        // Direct binaries start in milliseconds without shell startup lock
+        // contention: short ones must be reaped while `sleep 1.0` still runs.
+        let mut saw_only_long_left = false;
+        for _ in 0..100 {
+            if ACTIVE_COMMANDS.load(Ordering::Relaxed) <= baseline + 1 {
+                saw_only_long_left = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_only_long_left,
+            "short commands must be reaped while a long-running command is still active"
+        );
+
+        for _ in 0..300 {
+            if ACTIVE_COMMANDS.load(Ordering::Relaxed) == baseline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("waiter threads must eventually reap all spawned commands");
+    }
+
+    /// #feature ACT-BANK
+    #[test]
+    fn bank_actions_do_not_wrap_around() {
+        let (mut app, _ctx) = make_test_app(sample_config());
+        set_actions_on_layer_a(&mut app, "in0", vec![Action::BankDecrement]);
+        app.active_layers.insert(PORT.into(), "A".into());
+        for _ in 0..3 {
+            app.handle_midi_event(MidiEvent::Cc {
+                port_name: PORT.into(),
+                channel: 0,
+                controller: 7,
+                value: 1,
+            });
+        }
+        let bank_a = app.config.devices.get(PORT).unwrap().layers[0].bank_offset;
+        assert_eq!(bank_a, 0);
+    }
+
+    /// #feature ACT-MULTI
+    #[test]
+    fn multi_action_entry_executes_all_actions_in_sequence() {
+        let (mut app, ctx) = make_test_app(sample_config());
+        set_actions_on_layer_a(
+            &mut app,
+            "in0",
+            vec![Action::SetBankOffset { offset: 24 }, Action::BankIncrement],
+        );
+        app.handle_midi_event(MidiEvent::Cc {
+            port_name: PORT.into(),
+            channel: 0,
+            controller: 7,
+            value: 1,
+        });
+        let dev = app.config.devices.get(PORT).unwrap();
+        assert_eq!(dev.layers[0].bank_offset, 32);
+        // Feedback + visual evaluation also triggered without panic.
+        let _ = ctx.pw_cmd_rx.try_recv();
     }
 }

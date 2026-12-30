@@ -360,21 +360,37 @@ fn signal_action_params<'a>(
             )
             .into()
         }
-        Action::RunCommand { command } => text_input("command", command)
-            .on_input(update_action(
-                icon_idx,
-                se_idx,
-                a_idx,
-                action.clone(),
-                |a, s| {
-                    if let Action::RunCommand { command } = a {
-                        *command = s;
-                    }
-                },
-            ))
-            .width(Length::Fixed(250.0))
-            .size(11.0)
-            .into(),
+        Action::RunCommand { command, shell } => {
+            let cmd_input = text_input("command", command)
+                .on_input(update_action(
+                    icon_idx,
+                    se_idx,
+                    a_idx,
+                    action.clone(),
+                    |a, s| {
+                        if let Action::RunCommand { command, .. } = a {
+                            *command = s;
+                        }
+                    },
+                ))
+                .width(Length::Fixed(250.0))
+                .size(11.0);
+            let shell_input = text_input("shell (default $SHELL)", shell.as_deref().unwrap_or(""))
+                .on_input(update_action(
+                    icon_idx,
+                    se_idx,
+                    a_idx,
+                    action.clone(),
+                    |a, s: String| {
+                        if let Action::RunCommand { shell, .. } = a {
+                            *shell = if s.trim().is_empty() { None } else { Some(s) };
+                        }
+                    },
+                ))
+                .width(Length::Fixed(250.0))
+                .size(11.0);
+            column![cmd_input, shell_input].spacing(2.0).into()
+        }
         Action::SetBankOffset { offset } => {
             let off_input = text_input("offset", &offset.to_string())
                 .on_input(update_action(
