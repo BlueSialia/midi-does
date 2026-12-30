@@ -75,7 +75,7 @@ The release workflows use Conventional Commits and a release pull request to sep
 
 ### `release-pr.yml` — Release pull request
 
-**Trigger:** pushes to `main`.
+**Trigger:** after the `Release` workflow completes successfully on `main` (`workflow_run`).
 
 The workflow:
 
