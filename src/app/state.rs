@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::Task;
@@ -43,63 +43,110 @@ impl App {
         self.last_edit = Instant::now();
     }
 
-    pub(super) fn save_config(&mut self) {
-        match self.config.save() {
+    pub(super) fn save_config(&mut self) -> bool {
+        if self.config_load_failed {
+            self.status_message =
+                "Config failed to load earlier; saving disabled to avoid overwriting config.toml"
+                    .into();
+            return false;
+        }
+        let result = match &self.config_save_path {
+            Some(path) => self.config.save_to(path),
+            None => self.config.save(),
+        };
+        match result {
             Ok(()) => {
                 self.dirty = false;
                 self.last_edit = Instant::now();
                 self.last_periodic_save = Instant::now();
+                self.save_retry_after = None;
+                true
             }
-            Err(e) => error!("config.save failed: {e}"),
-        }
-    }
-
-    pub(super) fn poll_events(&mut self) {
-        loop {
-            match self.midi_rx.try_recv() {
-                Ok(event) => self.handle_midi_event(event),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if !self.midi_rx_disconnected {
-                        self.midi_rx_disconnected = true;
-                        log::warn!("MIDI event channel disconnected");
-                    }
-                    break;
-                }
-            }
-        }
-        loop {
-            match self.pw_rx.try_recv() {
-                Ok(event) => self.handle_pw_event(event),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if !self.pw_rx_disconnected {
-                        self.pw_rx_disconnected = true;
-                        log::warn!("PipeWire event channel disconnected");
-                    }
-                    break;
-                }
+            Err(e) => {
+                error!("config.save failed: {e}");
+                self.status_message = format!("Failed to save config: {e}");
+                self.save_retry_after = Some(Instant::now() + super::CONFIG_SAVE_RETRY_BACKOFF);
+                false
             }
         }
     }
 
-    pub(super) fn poll_worker_output(&mut self) {
-        while let Ok(output) = self.feedback_rx.try_recv() {
-            match output {
-                FeedbackOutput::Feedback(results) => {
-                    for out in results {
-                        let key = ControlRef::new(&out.device, &out.hardware_id, &out.output_label);
-                        if self.last_feedback_result.get(&key) == Some(&out.result) {
-                            continue;
-                        }
-                        if let Some(handle) = self.output_handles.get_mut(&out.device) {
-                            apply_feedback_to_handle(handle, &out.output, &out.result);
-                            self.last_feedback_result.insert(key, out.result);
-                        }
+    pub(super) fn request_quit(&mut self) -> Task<AppMessage> {
+        if self.try_quit() {
+            iced::exit()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Returns `true` when the app should exit now. Dirty config is saved
+    /// first; if saving is impossible or fails, a second confirmation within
+    /// 10 s explicitly discards the unsaved session edits. Even then,
+    /// `save_config` is never called after a load failure, so the original
+    /// unreadable file on disk is never overwritten.
+    pub(super) fn try_quit(&mut self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        if !self.config_load_failed && self.save_config() {
+            self.quit_confirm_deadline = None;
+            return true;
+        }
+        let now = Instant::now();
+        if self
+            .quit_confirm_deadline
+            .is_some_and(|deadline| now < deadline)
+        {
+            return true;
+        }
+        self.quit_confirm_deadline = Some(now + Duration::from_secs(10));
+        self.status_message = if self.config_load_failed {
+            "Original config file is protected from overwrite. Press Quit/Ctrl+Q again within 10 s to discard unsaved session changes and quit.".into()
+        } else {
+            "Could not save config changes. Press Quit/Ctrl+Q again within 10 s to discard unsaved changes and quit."
+                .into()
+        };
+        false
+    }
+
+    pub(super) fn handle_feedback_output(&mut self, output: FeedbackOutput) {
+        match output {
+            FeedbackOutput::Feedback(results) => {
+                for out in results {
+                    let key = ControlRef::new(&out.device, &out.hardware_id, &out.output_label);
+                    if !accept_seq(&mut self.last_feedback_seq, key.clone(), out.seq) {
+                        continue;
+                    }
+                    // Drop late results from an evaluation submitted before
+                    // a feedback entry or output destination was removed or
+                    // changed, so stale values cannot resurrect cleared LEDs.
+                    if !is_current_feedback_result(&self.driven_feedback_outputs, &key, &out.output)
+                    {
+                        continue;
+                    }
+                    if !should_write_feedback(
+                        &self.last_feedback_sent,
+                        &key,
+                        &out.output,
+                        &out.result,
+                    ) {
+                        continue;
+                    }
+                    if let Some(handle) = self.output_handles.get_mut(&key.device)
+                        && apply_feedback_to_handle(handle, &out.output, &out.result)
+                    {
+                        self.last_feedback_sent
+                            .insert(key, (out.output, out.result));
                     }
                 }
-                FeedbackOutput::Visuals(results) => {
-                    for out in results {
+            }
+            FeedbackOutput::Visuals(results) => {
+                if self.window_id.is_none() {
+                    return;
+                }
+                for out in results {
+                    let key = (out.device.clone(), out.hardware_id.clone());
+                    if accept_seq(&mut self.last_visual_seq, key.clone(), out.seq) {
                         self.visual_values
                             .insert((out.device, out.hardware_id), out.value);
                     }
@@ -108,30 +155,27 @@ impl App {
         }
     }
 
-    pub(super) fn poll_tray(&mut self) -> Task<AppMessage> {
-        let mut task: Task<AppMessage> = Task::none();
-        while let Ok(msg) = self.tray_rx.try_recv() {
-            match msg {
-                TrayMessage::ShowWindow => {
-                    if let Some(id) = self.window_id {
-                        task = iced::window::set_mode(id, iced::window::Mode::Windowed)
-                            .chain(iced::window::gain_focus(id));
-                    }
-                }
-                TrayMessage::Quit => {
-                    self.save_config();
-                    return iced::exit();
+    pub(super) fn handle_tray_message(&mut self, msg: TrayMessage) -> Task<AppMessage> {
+        match msg {
+            TrayMessage::ShowWindow => {
+                if let Some(id) = self.window_id {
+                    iced::window::set_mode(id, iced::window::Mode::Windowed)
+                        .chain(iced::window::gain_focus(id))
+                } else {
+                    let (id, open) = iced::window::open(super::window_settings());
+                    self.window_id = Some(id);
+                    self.send_visual_evaluation();
+                    open.map(AppMessage::WindowOpened)
                 }
             }
+            TrayMessage::Quit => self.request_quit(),
         }
-        task
     }
 
     pub(super) fn poll_hotplug(&mut self) {
-        if self.last_hotplug_check.elapsed() < Duration::from_secs(3) {
+        if !self.midi_manager.ensure_initialized() {
             return;
         }
-        self.last_hotplug_check = Instant::now();
 
         let available: HashSet<String> = self
             .midi_manager
@@ -244,9 +288,35 @@ impl App {
         map(self).retain(|key, _| key != &target);
     }
 
-    fn clear_feedback_state(&mut self, device: &str) {
-        self.last_feedback_result
+    pub(super) fn clear_feedback_state(&mut self, device: &str) {
+        self.last_feedback_sent
             .retain(|key, _| key.device != device);
+        self.driven_feedback_outputs
+            .retain(|key, _| key.device != device);
+    }
+
+    /// Send neutral values to feedback outputs we previously drove on a device
+    /// or hardware icon before removing them, and forget their cached state.
+    pub(super) fn clear_driven_feedback_for(&mut self, device: &str, hardware: Option<&str>) {
+        let to_clear: Vec<(ControlRef, HardwareOutput)> = self
+            .driven_feedback_outputs
+            .iter()
+            .filter(|(k, _)| k.device == device && hardware.is_none_or(|hw| k.hardware == hw))
+            .map(|(k, o)| (k.clone(), o.clone()))
+            .collect();
+        for (key, out) in to_clear {
+            if let Some(handle) = self.output_handles.get_mut(&key.device) {
+                apply_feedback_to_handle(
+                    handle,
+                    &out,
+                    &super::feedback::neutral_feedback_result(out.kind),
+                );
+            }
+            self.driven_feedback_outputs.remove(&key);
+            self.last_feedback_sent.remove(&key);
+        }
+        self.last_feedback_sent
+            .retain(|k, _| k.device != device || hardware.is_some_and(|hw| k.hardware != hw));
     }
 
     pub(super) fn hardware_input_mut(
@@ -421,18 +491,17 @@ impl App {
                 }
             }
         });
-        self.clear_selected_control_state(|s| &mut s.last_feedback_result, hw_id, &old);
         self.mark_dirty();
+        self.send_feedback();
     }
 }
 
 impl App {
-    fn handle_pw_event(&mut self, event: PwEvent) {
+    pub(super) fn handle_pw_event(&mut self, event: PwEvent) {
         match event {
             PwEvent::ObjectsUpdated { objects, edges } => {
                 self.pw_objects = Arc::new(objects);
                 self.pw_edges = Arc::new(edges);
-                self.pw_connected = true;
                 self.send_feedback();
                 self.send_visual_evaluation();
             }

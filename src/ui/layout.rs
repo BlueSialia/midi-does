@@ -21,11 +21,18 @@ pub(super) fn status_bar(app: &App) -> Element<'_, Message> {
         String::new()
     };
     let info = text(layer_info).size(11.0);
-    container(row![status_text, info].spacing(8.0))
-        .style(sbar_style)
-        .padding(Padding::new(2.0))
-        .width(Length::Fill)
-        .into()
+    let quit_btn = button(text("Quit").size(11.0))
+        .on_press(Message::QuitApp)
+        .padding(Padding::new(2.0));
+    container(
+        row![status_text, info, quit_btn]
+            .spacing(8.0)
+            .align_y(Vertical::Center),
+    )
+    .style(sbar_style)
+    .padding(Padding::new(2.0))
+    .width(Length::Fill)
+    .into()
 }
 
 pub(super) fn midi_monitor(app: &App) -> Element<'_, Message> {

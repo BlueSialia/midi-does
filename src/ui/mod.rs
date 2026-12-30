@@ -52,6 +52,8 @@ pub enum Message {
     },
     UpdateNewLayerName(String),
 
+    QuitApp,
+
     // Add device dialog
     AddDeviceClicked,
     AddDeviceDialog(add_dialog::Message),

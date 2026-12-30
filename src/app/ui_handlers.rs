@@ -128,6 +128,7 @@ impl App {
                 }
                 self.selected_layer = Some(layer);
                 self.clear_editing();
+                self.send_feedback();
                 self.send_visual_evaluation();
                 Task::none()
             }
@@ -150,6 +151,7 @@ impl App {
                     }
                     self.selected_layer = Some(name);
                     self.clear_editing();
+                    self.send_feedback();
                     self.send_visual_evaluation();
                 }
                 Task::none()
@@ -166,6 +168,7 @@ impl App {
                     }
                     self.repair_active_layer();
                     self.clear_editing();
+                    self.send_feedback();
                     self.send_visual_evaluation();
                 }
                 Task::none()
@@ -197,6 +200,7 @@ impl App {
                     {
                         self.active_layers.insert(device_name.clone(), new.clone());
                     }
+                    self.send_feedback();
                     self.send_visual_evaluation();
                 } else {
                     self.status_message = if new.is_empty() {
@@ -282,6 +286,9 @@ impl App {
 
             ui::Message::RemoveHardware(id) => {
                 let was_editing = self.editing_icon_idx.is_some();
+                if let Some(device_name) = self.selected_device_name.clone() {
+                    self.clear_driven_feedback_for(&device_name, Some(&id));
+                }
                 if let Some(device) = self.selected_device_mut() {
                     device.hardware.retain(|h| h.id != id);
                     for layer in &mut device.layers {
@@ -292,10 +299,9 @@ impl App {
                 if let Some(device_name) = self.selected_device_name.clone() {
                     self.visual_values
                         .retain(|(d, h), _| d != &device_name || h != &id);
-                    self.last_feedback_result
-                        .retain(|k, _| k.device != device_name || k.hardware != id);
                     self.last_input_value
                         .retain(|k, _| k.device != device_name || k.hardware != id);
+                    self.send_feedback();
                 }
                 if was_editing {
                     self.editing_icon_idx = None;
@@ -361,10 +367,9 @@ impl App {
                 if let Some(device_name) = device_name {
                     self.visual_values
                         .retain(|(d, h), _| d != &device_name || h != &old_id);
-                    self.last_feedback_result
-                        .retain(|k, _| k.device != device_name || k.hardware != old_id);
                     self.last_input_value
                         .retain(|k, _| k.device != device_name || k.hardware != old_id);
+                    self.send_feedback();
                 }
                 Task::none()
             }
@@ -469,21 +474,34 @@ impl App {
     fn handle_editor_message(&mut self, msg: ui::Message) -> Task<AppMessage> {
         match msg {
             ui::Message::Faceplate(msg) => self.handle_faceplate_message(msg),
-            ui::Message::KeyPress(key, modifiers) => {
-                self.handle_keypress(key, modifiers);
-                Task::none()
-            }
+            ui::Message::KeyPress(key, modifiers) => self.handle_keypress(key, modifiers),
             ui::Message::UpdateGridCols(cols) => {
-                if let Some(device) = self.selected_device_mut() {
-                    device.grid_columns = cols.max(1);
-                    self.mark_dirty();
+                let valid = self
+                    .selected_device()
+                    .is_some_and(|d| grid_resize_valid(d, cols, d.grid_rows));
+                if valid {
+                    if let Some(device) = self.selected_device_mut() {
+                        device.grid_columns = cols;
+                        self.mark_dirty();
+                    }
+                } else {
+                    self.status_message =
+                        "Cannot shrink columns below existing icon positions/spans".into();
                 }
                 Task::none()
             }
             ui::Message::UpdateGridRows(rows) => {
-                if let Some(device) = self.selected_device_mut() {
-                    device.grid_rows = rows.max(1);
-                    self.mark_dirty();
+                let valid = self
+                    .selected_device()
+                    .is_some_and(|d| grid_resize_valid(d, d.grid_columns, rows));
+                if valid {
+                    if let Some(device) = self.selected_device_mut() {
+                        device.grid_rows = rows;
+                        self.mark_dirty();
+                    }
+                } else {
+                    self.status_message =
+                        "Cannot shrink rows below existing icon positions/spans".into();
                 }
                 Task::none()
             }
@@ -721,6 +739,7 @@ impl App {
     ) {
         if self.with_software(icon_idx, f).unwrap_or(false) {
             self.mark_dirty();
+            self.send_feedback();
             if reevaluate_visuals {
                 self.send_visual_evaluation();
             }
@@ -764,7 +783,11 @@ impl App {
         }
     }
 
-    fn handle_keypress(&mut self, key: Key, modifiers: iced::keyboard::Modifiers) {
+    fn handle_keypress(
+        &mut self,
+        key: Key,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> Task<AppMessage> {
         match key {
             Key::Named(keyboard::key::Named::Escape) => {
                 if self.show_add_dialog {
@@ -772,6 +795,7 @@ impl App {
                 } else if self.editing_icon_idx.is_some() {
                     self.clear_editing();
                 }
+                Task::none()
             }
             Key::Character(c)
                 if c.as_str() == "s"
@@ -780,8 +804,10 @@ impl App {
                     && self.editing_icon_idx.is_some() =>
             {
                 self.clear_editing();
+                Task::none()
             }
-            _ => {}
+            Key::Character(c) if c.as_str() == "q" && modifiers.control() => self.request_quit(),
+            _ => Task::none(),
         }
     }
 

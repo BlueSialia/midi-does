@@ -70,7 +70,10 @@ impl ksni::Tray for TrayState {
     }
 }
 
-pub fn spawn(tooltip: String) -> mpsc::Receiver<TrayMessage> {
+/// Spawn the system tray service. Returns the message receiver and whether
+/// the tray is available (false if startup failed, so callers must not hide
+/// the main window behind an unreachable tray icon).
+pub fn spawn(tooltip: String) -> (mpsc::Receiver<TrayMessage>, bool) {
     let (tx, rx) = mpsc::channel();
 
     let tray = TrayState {
@@ -78,9 +81,42 @@ pub fn spawn(tooltip: String) -> mpsc::Receiver<TrayMessage> {
         sender: tx,
     };
 
-    if let Err(e) = tray.spawn() {
-        log::error!("Failed to spawn tray service: {e}");
+    match tray.spawn() {
+        Ok(_) => (rx, true),
+        Err(e) => {
+            log::error!("Failed to spawn tray service: {e}");
+            (rx, false)
+        }
     }
+}
 
-    rx
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::{MenuItem, Tray};
+
+    /// #feature UI-TRAY
+    #[test]
+    fn tray_menu_exposes_show_and_quit_and_activate_requests_show() {
+        let (tx, rx) = mpsc::channel();
+        let mut tray = TrayState {
+            tooltip: "tip".into(),
+            sender: tx,
+        };
+        assert_eq!(tray.icon_name(), "midi-does");
+        assert_eq!(tray.title(), "midi-does");
+
+        tray.activate(0, 0);
+        assert!(matches!(rx.try_recv(), Ok(TrayMessage::ShowWindow)));
+
+        let menu = tray.menu();
+        let labels: Vec<&str> = menu
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(std) => Some(std.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, vec!["Show", "Quit"]);
+    }
 }

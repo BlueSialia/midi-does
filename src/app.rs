@@ -6,23 +6,46 @@ use iced::keyboard;
 use iced::{Element, Subscription, Task, Theme};
 
 use crate::actions::{EncoderMode, VolumeMode};
-use crate::config::{Config, ControlRef, DeviceConfig, HardwareDef, LayerDef};
+use crate::config::{Config, ControlRef, DeviceConfig, HardwareDef, HardwareOutput, LayerDef};
 use crate::midi::{MidiEvent, MidiManager, MidiOutputHandle};
 use crate::pipewire::{PwCommand, PwEvent, PwObject};
 use crate::tray::{self, TrayMessage};
 use crate::ui;
 
+mod bridge;
 mod dispatch;
 mod feedback;
 mod state;
 mod ui_handlers;
 
-use feedback::{FeedbackBus, FeedbackOutput, FeedbackResult, feedback_worker};
+use feedback::{
+    CustomBus, FeedbackEval, FeedbackOutput, FeedbackResult, LatestLane, VisualEval, custom_worker,
+    pure_feedback_worker, pure_visual_worker,
+};
+
+const WINDOW_ICON: &[u8] = include_bytes!("../assets/midi-does-256.png");
+
+/// Shared window settings for both the initial window and tray reopens.
+pub fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(900.0, 600.0),
+        resizable: true,
+        exit_on_close_request: false,
+        icon: iced::window::icon::from_file_data(WINDOW_ICON, None).ok(),
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "midi-does".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
 
 /// How long a volume set by the app is protected from stale PipeWire refresh values.
 const VOLUME_FIGHT_WINDOW: Duration = Duration::from_millis(500);
 /// Debounce before persisting a dirty config, measured from the last edit.
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Backoff between retries after a failed config save.
+const CONFIG_SAVE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum time unsaved edits may accumulate while editing continuously.
 const CONFIG_SAVE_PERIOD: Duration = Duration::from_secs(300);
 
@@ -153,20 +176,39 @@ fn apply_volume(p: &VolumeParams, current: Option<f64>) -> Option<f64> {
     }
 }
 
+/// Public carrier keeping private worker output types off the exported enum.
+#[derive(Debug, Clone)]
+pub struct WorkerBatch(FeedbackOutput);
+
 #[derive(Debug, Clone)]
 pub enum AppMessage {
     Ui(ui::Message),
-    Tick,
     WindowOpened(iced::window::Id),
+    WindowClosed(iced::window::Id),
     CloseRequested(iced::window::Id),
+    MidiEvent(MidiEvent),
+    MidiChannelClosed,
+    PwEvent(PwEvent),
+    PwChannelClosed,
+    WorkerBatch(WorkerBatch),
+    TrayMessage(TrayMessage),
+    TrayChannelClosed,
+    HotplugPoll,
+    AutosaveTick,
+    RefreshEvalTick,
 }
 
 impl App {
     pub fn new() -> (Self, Task<AppMessage>) {
+        let mut config_load_failed = false;
+        let mut initial_status = "Starting...".to_string();
         let config = match Config::load() {
             Ok(c) => c,
             Err(e) => {
                 log::error!("Failed to load config: {e}");
+                config_load_failed = true;
+                initial_status =
+                    format!("Config load failed: {e} — saving disabled to protect file");
                 Config::default()
             }
         };
@@ -206,18 +248,20 @@ impl App {
             }
         }
 
-        let tray_rx = tray::spawn("midi-does".into());
+        let (tray_rx, tray_available) = tray::spawn("midi-does".into());
+        bridge::init_bridges(midi_rx, pw_rx, feedback_rx, tray_rx);
+        let (initial_window_id, open_task) = iced::window::open(window_settings());
 
         (
             App {
                 config,
                 midi_manager,
-                midi_rx,
-                pw_rx,
-                tray_rx,
+                tray_available,
+                config_load_failed,
+                config_save_path: None,
                 output_handles,
                 system_theme: detect_system_theme(),
-                window_id: None,
+                window_id: Some(initial_window_id),
                 selected_device_name: None,
                 selected_layer: None,
                 active_layers,
@@ -265,28 +309,94 @@ impl App {
         match message {
             AppMessage::Ui(msg) => self.handle_ui_message(msg),
             AppMessage::WindowOpened(id) => {
-                self.window_id = Some(id);
+                // Ignore a stale open-task result if window was already closed
+                // to tray or superseded by a newer window before task resolved.
+                if self.window_id != Some(id) {
+                    return Task::none();
+                }
+                self.send_visual_evaluation();
+                Task::none()
+            }
+            AppMessage::WindowClosed(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                    self.pure_visual_lane.clear();
+                    self.custom_bus.clear_visuals();
+                }
                 Task::none()
             }
             AppMessage::CloseRequested(id) => {
-                self.window_id = Some(id);
-                if std::env::var_os("DISPLAY").is_some() {
-                    iced::window::set_mode(id, iced::window::Mode::Hidden)
+                // Ignore stale close requests for an old, already-closed window
+                // so they cannot clear a newer reopened window's id.
+                if self.window_id != Some(id) {
+                    return Task::none();
+                }
+                if self.tray_available {
+                    // Close the native window to tray: removes it from Iced's
+                    // window manager so hidden windows never rebuild or redraw.
+                    self.window_id = None;
+                    self.pure_visual_lane.clear();
+                    self.custom_bus.clear_visuals();
+                    iced::window::close(id)
                 } else {
-                    iced::window::minimize(id, true)
+                    self.request_quit()
                 }
             }
-            AppMessage::Tick => {
-                self.poll_events();
-                self.poll_worker_output();
-                let tray_task = self.poll_tray();
+            AppMessage::MidiEvent(event) => {
+                self.handle_midi_event(event);
+                Task::none()
+            }
+            AppMessage::MidiChannelClosed => {
+                if !self.midi_rx_disconnected {
+                    self.midi_rx_disconnected = true;
+                    log::warn!("MIDI event channel disconnected");
+                }
+                Task::none()
+            }
+            AppMessage::PwEvent(event) => {
+                self.handle_pw_event(event);
+                Task::none()
+            }
+            AppMessage::PwChannelClosed => {
+                if !self.pw_rx_disconnected {
+                    self.pw_rx_disconnected = true;
+                    log::warn!("PipeWire event channel disconnected");
+                }
+                Task::none()
+            }
+            AppMessage::WorkerBatch(batch) => {
+                self.handle_feedback_output(batch.0);
+                Task::none()
+            }
+            AppMessage::TrayMessage(msg) => self.handle_tray_message(msg),
+            AppMessage::TrayChannelClosed => {
+                if self.tray_available {
+                    self.tray_available = false;
+                    log::warn!("Tray channel disconnected; window close will now exit");
+                }
+                Task::none()
+            }
+            AppMessage::HotplugPoll => {
                 self.poll_hotplug();
+                Task::none()
+            }
+            AppMessage::AutosaveTick => {
                 let debounce_elapsed = self.last_edit.elapsed() > CONFIG_SAVE_DEBOUNCE;
                 let periodic_elapsed = self.last_periodic_save.elapsed() > CONFIG_SAVE_PERIOD;
-                if self.dirty && (debounce_elapsed || periodic_elapsed) {
+                let retry_ready = self.save_retry_after.is_none_or(|t| Instant::now() >= t);
+                if self.dirty
+                    && !self.config_load_failed
+                    && retry_ready
+                    && (debounce_elapsed || periodic_elapsed)
+                {
                     self.save_config();
                 }
-                tray_task
+                Task::none()
+            }
+            AppMessage::RefreshEvalTick => {
+                self.send_feedback();
+                self.send_visual_evaluation();
+                Task::none()
             }
         }
     }
@@ -296,21 +406,54 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<AppMessage> {
-        Subscription::batch([
-            iced::time::every(Duration::from_millis(33)).map(|_| AppMessage::Tick),
+        let mut subs = vec![
+            Subscription::run(bridge::midi_stream).map(|o| match o {
+                Some(e) => AppMessage::MidiEvent(e),
+                None => AppMessage::MidiChannelClosed,
+            }),
+            Subscription::run(bridge::pw_stream).map(|o| match o {
+                Some(e) => AppMessage::PwEvent(e),
+                None => AppMessage::PwChannelClosed,
+            }),
+            Subscription::run(bridge::worker_stream).map(|o| match o {
+                Some(w) => AppMessage::WorkerBatch(WorkerBatch(w)),
+                None => AppMessage::Ui(ui::Message::Nop),
+            }),
+            iced::time::every(Duration::from_secs(3)).map(|_| AppMessage::HotplugPoll),
+            iced::window::close_requests().map(AppMessage::CloseRequested),
+            iced::window::close_events().map(AppMessage::WindowClosed),
             iced::keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed { key, modifiers, .. } => {
                     Some(AppMessage::Ui(ui::Message::KeyPress(key, modifiers)))
                 }
                 _ => None,
             }),
-            iced::window::open_events().map(AppMessage::WindowOpened),
-            iced::window::close_requests().map(AppMessage::CloseRequested),
-        ])
+        ];
+
+        if self.tray_available {
+            subs.push(Subscription::run(bridge::tray_stream).map(|o| match o {
+                Some(m) => AppMessage::TrayMessage(m),
+                None => AppMessage::TrayChannelClosed,
+            }));
+        }
+
+        // Sparse on-demand timers only — no periodic 33 ms tick exists.
+        if self.dirty {
+            subs.push(
+                iced::time::every(Duration::from_millis(500)).map(|_| AppMessage::AutosaveTick),
+            );
+        }
+        if let Some(interval) = self.refresh_timer_interval() {
+            subs.push(iced::time::every(interval).map(|_| AppMessage::RefreshEvalTick));
+        }
+
+        Subscription::batch(subs)
     }
 }
 
 pub(crate) fn encoder_delta(raw: u8, mode: EncoderMode) -> i8 {
+    // MIDI data bytes are 7-bit; mask defensively against malformed input.
+    let raw = raw & 0x7F;
     match mode {
         EncoderMode::SignMagnitude => {
             let sign = (raw & 0x40) != 0;
