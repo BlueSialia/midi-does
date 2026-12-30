@@ -109,7 +109,7 @@
               shortName = "Hippocratic-3.0";
               fullName = "Hippocratic License 3.0";
               url = "https://firstdonoharm.dev/";
-              free = true;
+              free = false;
             };
             mainProgram = "midi-does";
             platforms = pkgs.lib.platforms.linux;

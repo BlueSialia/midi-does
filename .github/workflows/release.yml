@@ -94,7 +94,20 @@ jobs:
         run: cargo generate-rpm
       - name: Package Nix recipe
         if: steps.metadata.outputs.should_release == 'true'
-        run: tar -czf "midi-does-${{ steps.metadata.outputs.version }}-nix.tar.gz" flake.nix flake.lock
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+
+          source_dir="$staging/midi-does-${VERSION}"
+          mkdir -p "$source_dir"
+          cp flake.nix flake.lock mise.toml Cargo.toml Cargo.lock "$source_dir/"
+          cp -R src data assets "$source_dir/"
+
+          tar -czf "midi-does-${VERSION}-nix.tar.gz" -C "$staging" "midi-does-${VERSION}"
       - name: Generate release notes
         if: steps.metadata.outputs.should_release == 'true'
         run: awk '/^## \[/{count++} count==1' CHANGELOG.md > release-notes.md

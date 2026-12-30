@@ -36,9 +36,9 @@ All GitHub Actions workflows live in `.github/workflows/`. Rust is pinned to the
 |---|---|---|
 | PR title | shell | Pull request titles follow Conventional Commits. |
 | Format | `cargo fmt --all -- --check` | Rust code is formatted with rustfmt. |
-| Clippy | `cargo clippy --all-targets --all-features -- -D warnings` | No Clippy warnings are present. |
-| Test | `cargo test --all` | Unit, integration, and documentation tests pass. |
-| Docs | `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps` | Documentation builds without warnings. |
+| Clippy | `cargo clippy --locked --all-targets --all-features -- -D warnings` | No Clippy warnings are present. |
+| Test | `cargo test --all --locked` | Unit, integration, and documentation tests pass. |
+| Docs | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps` | Documentation builds without warnings. |
 | Unused dependencies | `cargo machete` | No unused dependencies are declared. |
 
 The Clippy, Test, and Docs jobs install the native libraries required by PipeWire, ALSA, bindgen, Vulkan, X11, and Wayland before running.
@@ -101,7 +101,7 @@ The workflow:
 2. Runs the test suite with `cargo test --workspace --locked`.
 3. Builds the selected package's release binary with `cargo build --release --locked`.
 4. Strips the binary and builds the `.deb` and `.rpm` packages.
-5. Packages the Nix recipe (`flake.nix` and `flake.lock`).
+5. Packages the Nix recipe as `midi-does-<version>-nix.tar.gz`, containing a complete source snapshot plus the flake (`flake.nix`, `flake.lock`, `mise.toml`, `Cargo.toml`, `Cargo.lock`, `src/`, `data/`, `assets/`) inside `midi-does-<version>/`.
 6. Extracts the latest changelog section as release notes.
 7. Creates the GitHub release and attaches the binaries and packages. The release action creates the tag at the pushed commit.
 
@@ -112,9 +112,16 @@ Each release contains:
 | `midi-does` | Raw Linux release binary. |
 | `*.deb` | Debian/Ubuntu package with the binary, desktop entry, and icons. |
 | `*.rpm` | RPM package with the binary, desktop entry, and icons. |
-| `midi-does-<version>-nix.tar.gz` | Nix recipe containing `flake.nix` and `flake.lock`. |
+| `midi-does-<version>-nix.tar.gz` | Nix recipe containing a complete source snapshot plus the flake (`flake.nix`, `flake.lock`, `mise.toml`, `Cargo.toml`, `Cargo.lock`, `src/`, `data/`, `assets/`) inside `midi-does-<version>/`. |
 
-The Nix recipe builds the package from source via `nix build` or `nix run` against `packages.<system>.default`.
+The Nix recipe builds the package from source via `nix build` or `nix run .#default` against `packages.<system>.default`. Extract the tarball before building:
+
+```sh
+tar -xzf midi-does-<version>-nix.tar.gz
+cd midi-does-<version>
+nix build
+nix run .#default
+```
 
 ## Configuration files
 
